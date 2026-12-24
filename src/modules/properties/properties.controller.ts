@@ -108,9 +108,10 @@ export class PropertiesController {
     return this.propertiesService.updateSettings(propertyId, dto);
   }
 
-  @ApiOperation({ summary: "List the property's room types" })
+  @ApiOperation({ summary: "List the property's room types (owner or manager)" })
   @UseGuards(PropertyRoleGuard)
-  @PropertyRoles(PropertyRole.OWNER)
+  // Managers see rooms (desk, availability); editing stays owner-only.
+  @PropertyRoles(PropertyRole.OWNER, PropertyRole.MANAGER)
   @Get(':propertyId/rooms')
   getRooms(@Param('propertyId', ParseUUIDPipe) propertyId: string) {
     return this.propertiesService.getRooms(propertyId);

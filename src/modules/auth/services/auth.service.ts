@@ -21,7 +21,7 @@ import { FirebaseLoginDto } from '../dto/firebase-login.dto';
 import { GlobalRole, UserStatus } from '../entities/user.entity';
 import { AuthTokens } from '../interfaces/auth-tokens.interface';
 import { SessionMetadata } from '../interfaces/session-metadata.interface';
-import { UsersRepository } from '../repositories/user.repository';
+import { MyPropertyView, UsersRepository } from '../repositories/user.repository';
 import { OtpService } from './otp.service';
 import { TokenService } from './token.service';
 import { FirebaseService } from './firebase.service';
@@ -37,6 +37,14 @@ const DUMMY_PASSWORD_HASH =
   '$2b$12$CwTycUXWue0Thq9StjUM0uJ8aOcU/Qy.WhE0dV2OTC0qkO5e2kWyG';
 
 type PublicUser = Omit<User, 'passwordHash'>;
+
+/** Fields needed to create a phone-verified account. */
+export interface NewVerifiedUserInput {
+  phone: string;
+  email: string;
+  password: string;
+  name?: string;
+}
 
 type FirebaseLoginResponse =
   | { status: 'OK'; user: PublicUser; tokens: AuthTokens }
@@ -78,12 +86,30 @@ export class AuthService {
     if (!user) {
       throw new UnauthorizedException('User not found');
     }
+    const properties = await this.users.listPropertiesForUser(user.id);
     return {
       id: user.id,
       phone: user.phone,
       email: user.email,
+      name: user.name,
       globalRole: user.globalRole,
+      // Every property the user can work on, with their role there, so the
+      // portal can route owners vs managers and show a property switcher.
+      properties,
     };
+  }
+
+  /** GET /me/properties */
+  listMyProperties(payload: JwtPayload): Promise<MyPropertyView[]> {
+    return this.users.listPropertiesForUser(payload.id);
+  }
+
+  /**
+   * Consume a one-time OTP/Firebase verification token and return the
+   * verified phone. Exposed for flows outside this module (team invites).
+   */
+  consumeVerifiedPhone(verificationToken: string): Promise<string> {
+    return this.otp.consumeVerificationToken(verificationToken);
   }
 
   async getCapabilities(payload: JwtPayload) {
@@ -153,9 +179,26 @@ export class AuthService {
     metadata?: SessionMetadata,
   ): Promise<{ user: PublicUser; tokens: AuthTokens }> {
     const phone = await this.otp.consumeVerificationToken(dto.verificationToken);
+    return this.registerVerifiedUser(
+      { phone, email: dto.email, password: dto.password },
+      metadata,
+    );
+  }
+
+  /**
+   * Shared account-creation path (POST /auth/register and team-invite
+   * registration). The phone must already be verified by the caller.
+   * `withinTransaction` runs in the same DB transaction as the user insert.
+   */
+  async registerVerifiedUser(
+    input: NewVerifiedUserInput,
+    metadata?: SessionMetadata,
+    withinTransaction?: (tx: Prisma.TransactionClient, user: User) => Promise<void>,
+  ): Promise<{ user: PublicUser; tokens: AuthTokens }> {
+    const { phone } = input;
     const [phoneUser, emailUser] = await Promise.all([
       this.users.findByPhone(phone),
-      this.users.findByEmail(dto.email),
+      this.users.findByEmail(input.email),
     ]);
 
     if (phoneUser) {
@@ -165,18 +208,24 @@ export class AuthService {
       throw new ConflictException('Email already exists');
     }
 
-    const passwordHash = await bcrypt.hash(dto.password, 12);
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    const data: Prisma.UserCreateInput = {
+      phone,
+      email: input.email,
+      passwordHash,
+      globalRole: GlobalRole.USER,
+      isPhoneVerified: true,
+      isEmailVerified: false,
+      status: UserStatus.active,
+    };
+    if (input.name) {
+      data.name = input.name;
+    }
 
     try {
-      const user = await this.users.create({
-        phone,
-        email: dto.email,
-        passwordHash,
-        globalRole: GlobalRole.USER,
-        isPhoneVerified: true,
-        isEmailVerified: false,
-        status: UserStatus.active,
-      });
+      const user = withinTransaction
+        ? await this.users.createWithinTransaction(data, withinTransaction)
+        : await this.users.create(data);
       const tokens = await this.issueAndStoreTokens(user, metadata);
       this.logger.log({
         event: 'registration',

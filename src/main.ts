@@ -52,15 +52,19 @@ async function bootstrap(): Promise<void> {
     },
     credentials: true,
   });
-  // Serve locally-stored uploads (photos/documents) at /uploads. Marked
+  // Serve ONLY property photos statically (public listing images). Marked
   // Cross-Origin-Resource-Policy: cross-origin so the portal (3000) and
-  // storefront (3001) can load these assets across origins despite helmet's
-  // default same-site CORP. Storage lives on local disk in dev; swap the
-  // StorageService for S3 in prod (files would then be served from the bucket).
-  app.useStaticAssets(join(process.cwd(), 'uploads'), {
-    prefix: '/uploads/',
+  // storefront (3001) can load them across origins despite helmet's default
+  // same-site CORP. KYC documents under uploads/documents are NEVER served
+  // statically: they go through the authenticated
+  // GET /uploads/documents/:propertyId/:file route (UploadsController).
+  app.useStaticAssets(join(process.cwd(), 'uploads', 'photos'), {
+    prefix: '/uploads/photos/',
+    index: false,
+    dotfiles: 'deny',
     setHeaders: (res) => {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
     },
   });
 

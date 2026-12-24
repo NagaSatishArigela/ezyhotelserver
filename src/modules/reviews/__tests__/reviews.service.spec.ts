@@ -140,6 +140,7 @@ describe(ReviewsService.name, () => {
   };
   const prisma = {
     property: { update: jest.fn() },
+    userPropertyRole: { findFirst: jest.fn() },
     $queryRaw: jest.fn(),
   };
 
@@ -157,6 +158,7 @@ describe(ReviewsService.name, () => {
     );
     repo.computePropertyRating.mockResolvedValue([]);
     prisma.property.update.mockResolvedValue({});
+    prisma.userPropertyRole.findFirst.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -331,6 +333,22 @@ describe(ReviewsService.name, () => {
         }),
       );
       await expect(service.ownerReply('review-1', 'owner-1', 'Thanks!')).rejects.toThrow(ForbiddenException);
+    });
+
+    it('lets a manager of the property reply', async () => {
+      repo.findById.mockResolvedValue({ ...published, ownerId: 'owner-1' });
+      prisma.userPropertyRole.findFirst.mockResolvedValue({ id: 'role-1' });
+      repo.update.mockResolvedValue({ ...published, ownerReply: 'Thanks!' });
+      repo.createAuditEntry.mockResolvedValue({});
+
+      await service.ownerReply('review-1', 'manager-1', 'Thanks!');
+
+      expect(prisma.userPropertyRole.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ userId: 'manager-1', propertyId: 'prop-1' }),
+        }),
+      );
+      expect(repo.update).toHaveBeenCalledWith('review-1', expect.objectContaining({ ownerReply: 'Thanks!' }));
     });
 
     it('posts reply and creates audit entry', async () => {

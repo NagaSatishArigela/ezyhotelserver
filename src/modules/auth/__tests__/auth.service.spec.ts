@@ -49,6 +49,8 @@ describe(AuthService.name, () => {
     findByEmail: jest.fn(),
     findById: jest.fn(),
     create: jest.fn(),
+    createWithinTransaction: jest.fn(),
+    listPropertiesForUser: jest.fn(),
     createSession: jest.fn(),
     findSessionById: jest.fn(),
     rotateSessionRefreshToken: jest.fn(),
@@ -442,5 +444,58 @@ describe(AuthService.name, () => {
       service.logout({ refreshToken: 'valid-refresh-token' }),
     ).resolves.toEqual({ message: 'Logged out successfully' });
     expect(users.revokeSession).not.toHaveBeenCalled();
+  });
+
+  it('includes the properties the user can work on in the profile', async () => {
+    users.findById.mockResolvedValue(activeUser);
+    const properties = [
+      { id: 'p-1', name: 'Sea View', city: 'Vizag', status: 'approved', role: 'MANAGER', submissionRef: 'EZY-1', isActive: true },
+    ];
+    users.listPropertiesForUser.mockResolvedValue(properties);
+
+    await expect(service.getProfile({ id: activeUser.id, globalRole: GlobalRole.USER })).resolves.toEqual({
+      id: activeUser.id,
+      phone: activeUser.phone,
+      email: activeUser.email,
+      name: null,
+      globalRole: GlobalRole.USER,
+      properties,
+    });
+    expect(users.listPropertiesForUser).toHaveBeenCalledWith(activeUser.id);
+  });
+
+  it('runs the extra step in the user-create transaction for invite registration', async () => {
+    users.findByPhone.mockResolvedValue(null);
+    users.findByEmail.mockResolvedValue(null);
+    users.createWithinTransaction.mockResolvedValue({ ...activeUser, name: 'Ravi' });
+    const hook = jest.fn();
+
+    const result = await service.registerVerifiedUser(
+      { phone: '9876543210', email: 'guest@quicknest.in', password: 'QuickNest@123', name: 'Ravi' },
+      undefined,
+      hook,
+    );
+
+    expect(users.create).not.toHaveBeenCalled();
+    expect(users.createWithinTransaction).toHaveBeenCalledWith(
+      expect.objectContaining({ phone: '9876543210', name: 'Ravi', globalRole: GlobalRole.USER }),
+      hook,
+    );
+    expect(result.user).not.toHaveProperty('passwordHash');
+    expect(result.tokens.accessToken).toBe('access-token');
+  });
+
+  it('rejects an existing phone before creating an invite account', async () => {
+    users.findByPhone.mockResolvedValue(activeUser);
+    users.findByEmail.mockResolvedValue(null);
+
+    await expect(
+      service.registerVerifiedUser(
+        { phone: activeUser.phone, email: 'new@quicknest.in', password: 'QuickNest@123' },
+        undefined,
+        jest.fn(),
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(users.createWithinTransaction).not.toHaveBeenCalled();
   });
 });

@@ -28,8 +28,9 @@ export class OwnerReviewsController {
     return this.reviews.listForOwner(propertyId, Number(page), Number(limit));
   }
 
-  @ApiOperation({ summary: 'Post a public reply to a review' })
-  @PropertyRoles(PropertyRole.OWNER, PropertyRole.MANAGER)
+  @ApiOperation({ summary: 'Post a public reply to a review (owner or manager of its property)' })
+  // No property id in this route, so the property-role check runs in
+  // ReviewsService (owner or MANAGER/STAFF of the review's property).
   @Post('reviews/:id/reply')
   reply(
     @Param('id', ParseUUIDPipe) id: string,
@@ -39,8 +40,7 @@ export class OwnerReviewsController {
     return this.reviews.ownerReply(id, user.id, dto.reply);
   }
 
-  @ApiOperation({ summary: 'Flag a review for admin moderation' })
-  @PropertyRoles(PropertyRole.OWNER, PropertyRole.MANAGER)
+  @ApiOperation({ summary: 'Flag a review for admin moderation (owner or manager of its property)' })
   @Post('reviews/:id/flag')
   flag(
     @Param('id', ParseUUIDPipe) id: string,

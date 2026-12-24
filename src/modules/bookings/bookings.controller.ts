@@ -4,6 +4,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { NonProductionGuard } from '../../common/guards/non-production.guard';
 import { BookingsService } from './bookings.service';
 import { PaymentsService } from './payments.service';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
@@ -42,6 +43,7 @@ export class BookingsController {
   }
 
   @ApiOperation({ summary: 'Sandbox only: simulate the checkout widget signing a payment' })
+  @UseGuards(NonProductionGuard) // 404 in production
   @Post(':id/payment/simulate')
   simulatePayment(
     @Param('id', ParseUUIDPipe) id: string,

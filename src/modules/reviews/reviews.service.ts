@@ -7,7 +7,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, Review, ReviewAuditLog, ReviewStatus } from '@prisma/client';
+import { Prisma, PropertyRole, Review, ReviewAuditLog, ReviewStatus } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
@@ -363,7 +363,7 @@ export class ReviewsService {
   async ownerReply(reviewId: string, ownerId: string, reply: string): Promise<Review> {
     const review = await this.findOrThrow(reviewId);
 
-    if (review.ownerId !== ownerId) throw new ForbiddenException('Not your property');
+    await this.assertCanRespond(review, ownerId);
     if (review.status !== ReviewStatus.published) throw new ForbiddenException('Review is not published');
     if (review.ownerReply) throw new ConflictException('REPLY_ALREADY_EXISTS');
 
@@ -391,7 +391,7 @@ export class ReviewsService {
 
   async ownerFlag(reviewId: string, ownerId: string, reason?: string): Promise<void> {
     const review = await this.findOrThrow(reviewId);
-    if (review.ownerId !== ownerId) throw new ForbiddenException('Not your property');
+    await this.assertCanRespond(review, ownerId);
 
     const alreadyFlagged = await this.repo.findOwnerFlagForReview(reviewId, ownerId);
     if (alreadyFlagged) throw new ConflictException('ALREADY_FLAGGED_BY_OWNER');
@@ -613,6 +613,23 @@ export class ReviewsService {
   }
 
   // ─── Helpers ──────────────────────────────────────────────────────────────
+
+  /**
+   * The property's owner, or a MANAGER/STAFF member of that property (M11:
+   * managers reply to reviews), may reply to or flag a review.
+   */
+  private async assertCanRespond(review: Review, userId: string): Promise<void> {
+    if (review.ownerId === userId) return;
+    const role = await this.prisma.userPropertyRole.findFirst({
+      where: {
+        userId,
+        propertyId: review.propertyId,
+        role: { in: [PropertyRole.OWNER, PropertyRole.MANAGER, PropertyRole.STAFF] },
+      },
+      select: { id: true },
+    });
+    if (!role) throw new ForbiddenException('Not your property');
+  }
 
   private async findOrThrow(id: string): Promise<Review> {
     const review = await this.repo.findById(id);
