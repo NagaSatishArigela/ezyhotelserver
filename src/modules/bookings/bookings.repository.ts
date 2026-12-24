@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Booking, BookingStatus, Prisma, Property, RoomType } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
+import { Interval, peakConcurrent } from './capacity';
 
 const ACTIVE_STATUSES: BookingStatus[] = [
   BookingStatus.pending_payment,
@@ -10,6 +11,68 @@ const ACTIVE_STATUSES: BookingStatus[] = [
 ];
 
 export class SlotUnavailableError extends Error {}
+
+/** Thrown after repeated serialization conflicts; callers map it to a clean 409. */
+export class BookingConflictError extends Error {}
+
+const MAX_TX_RETRIES = 3;
+
+function isSerializationFailure(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code;
+  // P2034: Prisma "transaction failed due to a write conflict or a deadlock".
+  // 40001 / 40P01: raw Postgres serialization failure / deadlock.
+  return code === 'P2034' || code === '40001' || code === '40P01';
+}
+
+/**
+ * Run `fn` in a SERIALIZABLE transaction, retrying on serialization conflicts.
+ * Two guests racing for the last room get a clean "just booked" 409, never a 500.
+ */
+export async function withSerializableRetry<T>(
+  prisma: PrismaService,
+  fn: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await prisma.$transaction(fn, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (err) {
+      if (!isSerializationFailure(err)) throw err;
+      if (attempt >= MAX_TX_RETRIES) throw new BookingConflictError();
+    }
+  }
+}
+
+/**
+ * Per-room-type transaction lock (plan §3.3). Serialises every capacity check
+ * + insert for one room type so concurrent app bookings and desk walk-ins can't
+ * both take the last room. Released automatically at commit/rollback.
+ */
+export async function lockRoomType(tx: Prisma.TransactionClient, roomTypeId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${roomTypeId}::text, 0))`;
+}
+
+/** Active blocked intervals [checkInAt, blockedUntil) of a room type overlapping a window. */
+export async function blockedIntervals(
+  tx: Prisma.TransactionClient | PrismaService,
+  roomTypeId: string,
+  winStart: Date,
+  winEnd: Date,
+  excludeBookingId?: string,
+): Promise<Interval[]> {
+  const rows = await tx.booking.findMany({
+    where: {
+      roomTypeId,
+      status: { in: ACTIVE_STATUSES },
+      checkInAt: { lt: winEnd },
+      blockedUntil: { gt: winStart },
+      ...(excludeBookingId ? { id: { not: excludeBookingId } } : {}),
+    },
+    select: { checkInAt: true, blockedUntil: true },
+  });
+  return rows.map((r) => ({ start: r.checkInAt, end: r.blockedUntil }));
+}
+
+export { ACTIVE_STATUSES };
 
 @Injectable()
 export class BookingsRepository {
@@ -59,7 +122,7 @@ export class BookingsRepository {
         id: { not: excludeBookingId },
         status: { in: ACTIVE_STATUSES },
         checkInAt: { lt: checkOutAt },
-        checkOutAt: { gt: checkInAt },
+        blockedUntil: { gt: checkInAt },
       },
     });
     return count > 0;
@@ -71,36 +134,33 @@ export class BookingsRepository {
         roomTypeId,
         status: { in: ACTIVE_STATUSES },
         checkInAt: { lt: dayEnd },
-        checkOutAt: { gt: dayStart },
+        blockedUntil: { gt: dayStart },
       },
-      select: { checkInAt: true, checkOutAt: true },
+      select: { checkInAt: true, checkOutAt: true, blockedUntil: true },
     });
   }
 
+  /**
+   * Insert a booking if a room of its type is free for [checkInAt, blockedUntil)
+   * (plan §3.1–3.3): take the room-type lock, compute the PEAK number of rooms in
+   * use inside the window (not the raw overlap count), insert if peak < rooms.
+   * `sellable` is the room count after out-of-order rooms and pauses.
+   */
   async createWithOverlapCheck(
-    data: Prisma.BookingCreateInput,
+    data: Prisma.BookingUncheckedCreateInput,
     roomTypeId: string,
-    roomCount: number,
+    sellable: number,
     checkInAt: Date,
-    checkOutAt: Date,
+    blockedUntil: Date,
   ): Promise<Booking> {
-    return this.prisma.$transaction(
-      async (tx) => {
-        const overlapping = await tx.booking.count({
-          where: {
-            roomTypeId,
-            status: { in: ACTIVE_STATUSES },
-            checkInAt: { lt: checkOutAt },
-            checkOutAt: { gt: checkInAt },
-          },
-        });
-        if (overlapping >= roomCount) {
-          throw new SlotUnavailableError();
-        }
-        return tx.booking.create({ data });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-    );
+    return withSerializableRetry(this.prisma, async (tx) => {
+      await lockRoomType(tx, roomTypeId);
+      const intervals = await blockedIntervals(tx, roomTypeId, checkInAt, blockedUntil);
+      if (peakConcurrent(intervals, checkInAt, blockedUntil) >= sellable) {
+        throw new SlotUnavailableError();
+      }
+      return tx.booking.create({ data });
+    });
   }
 
   update(id: string, data: Prisma.BookingUpdateInput): Promise<Booking> {

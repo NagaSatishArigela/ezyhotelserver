@@ -100,6 +100,38 @@ model UserPropertyRole {
   @@schema("auth")
 }
 
+enum TeamInviteStatus {
+  pending
+  accepted
+  revoked
+  expired
+
+  @@schema("auth")
+}
+
+// M11: owner invites a manager/staff member to one property. The invite code is
+// shown to the owner once and stored only as a hash.
+model TeamInvite {
+  id               String           @id @default(uuid()) @db.Uuid
+  propertyId       String           @map("property_id") @db.Uuid
+  name             String           @db.VarChar(120)
+  phone            String           @db.VarChar(10)
+  email            String?          @db.VarChar(254)
+  role             PropertyRole
+  codeHash         String           @unique @map("code_hash")
+  status           TeamInviteStatus @default(pending)
+  invitedByUserId  String           @map("invited_by_user_id") @db.Uuid
+  acceptedByUserId String?          @map("accepted_by_user_id") @db.Uuid
+  expiresAt        DateTime         @map("expires_at")
+  createdAt        DateTime         @default(now()) @map("created_at")
+  updatedAt        DateTime         @updatedAt @map("updated_at")
+
+  @@index([propertyId, status])
+  @@index([phone])
+  @@map("team_invites")
+  @@schema("auth")
+}
+
 enum PropertyStatus {
   draft
   pending_review
@@ -224,6 +256,22 @@ model Property {
   defaultCheckoutTime String?  @map("default_checkout_time") @db.VarChar(5)
   seatingCapacity     Int?     @map("seating_capacity")
 
+  // --- M11: per-hour pricing, desk and house settings ---
+  // Minutes the room stays blocked after every check-out for cleaning.
+  cleaningBufferMinutes Int     @default(30) @map("cleaning_buffer_minutes")
+  // App check-in window in IST ("HH:MM"). Ignored when nightDesk is on.
+  checkinFrom           String  @default("06:00") @map("checkin_from") @db.VarChar(5)
+  checkinTo             String  @default("22:00") @map("checkin_to") @db.VarChar(5)
+  // 24-hour check-in: only when staff are at the desk all night.
+  nightDesk             Boolean @default(false) @map("night_desk")
+  requireGuestId        Boolean @default(true) @map("require_guest_id")
+  managersSeeRevenue    Boolean @default(false) @map("managers_see_revenue")
+  couplesWelcome        Boolean @default(true) @map("couples_welcome")
+  localIdAccepted       Boolean @default(false) @map("local_id_accepted")
+  minGuestAge           Int     @default(18) @map("min_guest_age")
+  dailyReportEmail      Boolean @default(true) @map("daily_report_email")
+  whatsappAlerts        Boolean @default(true) @map("whatsapp_alerts")
+
   // --- Deletion tier (72h fast-track / 30d standard) ---
   deletionRequestedAt  DateTime?      @map("deletion_requested_at")
   deletionScheduledFor DateTime?      @map("deletion_scheduled_for")
@@ -259,6 +307,11 @@ model RoomType {
   hourlyRatePaise  Int?             @map("hourly_rate_paise")
   fulldayRatePaise Int?             @map("fullday_rate_paise")
   maxOccupancy     Int?             @map("max_occupancy")
+  // M11: rooms of this type that cannot be sold right now (repairs etc.).
+  outOfOrderCount  Int              @default(0) @map("out_of_order_count")
+  outOfOrderReason String?          @map("out_of_order_reason") @db.VarChar(200)
+  // M11: owner paused sales of this room type (count treated as 0).
+  isPaused         Boolean          @default(false) @map("is_paused")
   createdAt        DateTime         @default(now()) @map("created_at")
   updatedAt        DateTime         @updatedAt @map("updated_at")
 
@@ -459,6 +512,31 @@ enum PaymentStatus {
   @@schema("bookings")
 }
 
+enum BookingSource {
+  app
+  walk_in
+
+  @@schema("bookings")
+}
+
+enum GuestIdType {
+  aadhaar
+  passport
+  driving_licence
+  voter_id
+  other
+
+  @@schema("bookings")
+}
+
+enum FormCStatus {
+  not_needed
+  pending
+  filed
+
+  @@schema("bookings")
+}
+
 enum BookingAdminActionType {
   void
   cancel
@@ -483,13 +561,38 @@ model Booking {
   propertyId String @map("property_id") @db.Uuid
   roomTypeId String @map("room_type_id") @db.Uuid
   ownerId    String @map("owner_id") @db.Uuid
-  guestId    String @map("guest_id") @db.Uuid
+  // Null for walk-in guests booked at the desk without an app account.
+  guestId    String? @map("guest_id") @db.Uuid
+
+  // M11: where the booking came from and which staff member created it.
+  source          BookingSource @default(app)
+  createdByUserId String?       @map("created_by_user_id") @db.Uuid
 
   bookingType   BookingType
   checkInAt     DateTime    @map("check_in_at")
   checkOutAt    DateTime    @map("check_out_at")
   durationHours Int         @map("duration_hours")
   guestCount    Int         @map("guest_count")
+
+  // M11: room stays blocked until this instant (check-out + cleaning buffer).
+  // Every availability/overlap check uses [checkInAt, blockedUntil).
+  blockedUntil    DateTime @map("blocked_until")
+  fullDays        Int      @default(0) @map("full_days")
+  extraHours      Int      @default(0) @map("extra_hours")
+  gstRatePct      Decimal  @default(18.00) @db.Decimal(5, 2) @map("gst_rate_pct")
+  pricingSnapshot Json?    @map("pricing_snapshot")
+
+  // M11: desk check-in details. Room numbers are assigned at check-in, in
+  // check-in order (never in advance) so the count-based capacity check stays
+  // sound. Only the LAST 4 digits of the guest ID are kept, encrypted.
+  roomNumber            String?      @map("room_number") @db.VarChar(20)
+  guestIdType           GuestIdType? @map("guest_id_type")
+  guestIdLast4Encrypted String?      @map("guest_id_last4_encrypted")
+  nationality           String?      @db.VarChar(60)
+  formCStatus           FormCStatus  @default(not_needed) @map("form_c_status")
+  formCRef              String?      @map("form_c_ref") @db.VarChar(60)
+  checkedInByUserId     String?      @map("checked_in_by_user_id") @db.Uuid
+  checkedOutByUserId    String?      @map("checked_out_by_user_id") @db.Uuid
 
   // Lead-guest contact captured at booking time (shown to the property at check-in)
   guestName       String? @map("guest_name")
@@ -532,6 +635,9 @@ model Booking {
 
   @@index([propertyId, checkInAt, checkOutAt])
   @@index([roomTypeId, status, checkInAt, checkOutAt]) // availability overlap query
+  @@index([roomTypeId, status, checkInAt, blockedUntil]) // M11 capacity sweep
+  @@index([propertyId, guestPhone])
+  @@index([propertyId, source])
   @@index([guestId])
   @@index([ownerId])
   @@index([status])
@@ -611,6 +717,106 @@ model BookingAdminAction {
 
   @@index([bookingId])
   @@map("booking_admin_actions")
+  @@schema("bookings")
+}
+
+enum ExtensionActor {
+  guest
+  desk
+  admin
+
+  @@schema("bookings")
+}
+
+// M11: one row per extension of a stay. amountPaise is the base price for the
+// added hours (new capped price − price already charged); gstPaise on top.
+model BookingExtension {
+  id               String         @id @default(uuid()) @db.Uuid
+  bookingId        String         @map("booking_id") @db.Uuid
+  oldCheckOutAt    DateTime       @map("old_check_out_at")
+  newCheckOutAt    DateTime       @map("new_check_out_at")
+  hoursAdded       Int            @map("hours_added")
+  amountPaise      Int            @map("amount_paise")
+  gstPaise         Int            @map("gst_paise")
+  platformFeePaise Int            @default(0) @map("platform_fee_paise")
+  actor            ExtensionActor
+  actorUserId      String?        @map("actor_user_id") @db.Uuid
+  paymentRef       String?        @map("payment_ref")
+  reason           String?        @db.VarChar(300)
+  createdAt        DateTime       @default(now()) @map("created_at")
+
+  @@index([bookingId])
+  @@map("booking_extensions")
+  @@schema("bookings")
+}
+
+// M11: desk notes on a booking (complaints, damage, lost items, police visits).
+model BookingNote {
+  id         String   @id @default(uuid()) @db.Uuid
+  bookingId  String   @map("booking_id") @db.Uuid
+  propertyId String   @map("property_id") @db.Uuid
+  category   String   @db.VarChar(40)
+  text       String   @db.VarChar(1000)
+  byUserId   String   @map("by_user_id") @db.Uuid
+  byName     String   @map("by_name") @db.VarChar(120)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([bookingId])
+  @@map("booking_notes")
+  @@schema("bookings")
+}
+
+// M11: append-only history of every desk/owner action on a booking. Also feeds
+// "your actions this shift" and the day report.
+model BookingActivity {
+  id          String   @id @default(uuid()) @db.Uuid
+  bookingId   String   @map("booking_id") @db.Uuid
+  propertyId  String   @map("property_id") @db.Uuid
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  actorName   String   @map("actor_name") @db.VarChar(120)
+  action      String   @db.VarChar(40)
+  details     String?  @db.VarChar(500)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([bookingId])
+  @@index([propertyId, createdAt])
+  @@index([propertyId, actorUserId, createdAt])
+  @@map("booking_activity")
+  @@schema("bookings")
+}
+
+// M11: shift handover note from one desk shift to the next.
+model ShiftHandover {
+  id                   String    @id @default(uuid()) @db.Uuid
+  propertyId           String    @map("property_id") @db.Uuid
+  fromUserId           String    @map("from_user_id") @db.Uuid
+  fromName             String    @map("from_name") @db.VarChar(120)
+  text                 String    @db.VarChar(2000)
+  cashPaise            Int       @default(0) @map("cash_paise")
+  upiPaise             Int       @default(0) @map("upi_paise")
+  cardPaise            Int       @default(0) @map("card_paise")
+  acknowledgedByUserId String?   @map("acknowledged_by_user_id") @db.Uuid
+  acknowledgedByName   String?   @map("acknowledged_by_name") @db.VarChar(120)
+  acknowledgedAt       DateTime? @map("acknowledged_at")
+  createdAt            DateTime  @default(now()) @map("created_at")
+
+  @@index([propertyId, createdAt])
+  @@map("shift_handovers")
+  @@schema("bookings")
+}
+
+// M11: end-of-day close for a property (IST business date, YYYY-MM-DD).
+model DayClose {
+  id             String   @id @default(uuid()) @db.Uuid
+  propertyId     String   @map("property_id") @db.Uuid
+  businessDate   String   @map("business_date") @db.VarChar(10)
+  closedByUserId String   @map("closed_by_user_id") @db.Uuid
+  closedByName   String   @map("closed_by_name") @db.VarChar(120)
+  summary        Json
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@unique([propertyId, businessDate])
+  @@map("day_closes")
   @@schema("bookings")
 }
 
@@ -743,6 +949,7 @@ enum LedgerAccount {
   gst_payable // GST collected, owed to govt (liability, pass-through)
   tds_payable // TDS withheld on payout, owed to govt (liability)
   bank_settlement // funds sent out to owner bank (asset/clearing)
+  hotel_collected // M11: money taken at the hotel desk, held by the hotel
 
   @@schema("finance")
 }
@@ -772,6 +979,34 @@ model LedgerEntry {
   @@index([account])
   @@index([refType, refId])
   @@map("ledger_entries")
+  @@schema("finance")
+}
+
+enum DeskPaymentMethod {
+  cash
+  hotel_upi
+  hotel_card
+
+  @@schema("finance")
+}
+
+// M11: money taken at the hotel desk (walk-ins, extensions). The money goes to
+// the hotel, never through the platform, so payouts must exclude it.
+model DeskPayment {
+  id            String            @id @default(uuid()) @db.Uuid
+  bookingId     String            @map("booking_id") @db.Uuid
+  propertyId    String            @map("property_id") @db.Uuid
+  extensionId   String?           @map("extension_id") @db.Uuid
+  method        DeskPaymentMethod
+  amountPaise   Int               @map("amount_paise")
+  reference     String?           @db.VarChar(80)
+  takenByUserId String            @map("taken_by_user_id") @db.Uuid
+  takenByName   String            @map("taken_by_name") @db.VarChar(120)
+  createdAt     DateTime          @default(now()) @map("created_at")
+
+  @@index([bookingId])
+  @@index([propertyId, createdAt])
+  @@map("desk_payments")
   @@schema("finance")
 }
 
@@ -989,6 +1224,20 @@ model PlatformSettings {
   minBookingHours         Int      @default(1)     @map("min_booking_hours")
   maxBookingHours         Int      @default(24)    @map("max_booking_hours")
   cancellationWindowHours Int      @default(24)    @map("cancellation_window_hours")
+  // M11: per-hour pricing with a full-day cap
+  maxStayDays             Int      @default(7)      @map("max_stay_days")
+  hourlyRateMinPaise      Int      @default(10000)  @map("hourly_rate_min_paise")
+  hourlyRateMaxPaise      Int      @default(500000) @map("hourly_rate_max_paise")
+  dayToHourlyMinRatio     Decimal  @default(4.00) @db.Decimal(5, 2) @map("day_to_hourly_min_ratio")
+  shortStayHoldMinutes    Int      @default(10)     @map("short_stay_hold_minutes")
+  // GST by tariff slab. The CA confirms the final rule; keep it in settings.
+  gstThresholdPaise       Int      @default(750000) @map("gst_threshold_paise")
+  gstLowPct               Decimal  @default(5.00)  @db.Decimal(5, 2) @map("gst_low_pct")
+  gstHighPct              Decimal  @default(18.00) @db.Decimal(5, 2) @map("gst_high_pct")
+  // room_day_price: test the room's full-day price against the threshold
+  // charged_amount: test the per-day amount actually charged
+  gstHourlyBasis          String   @default("room_day_price") @map("gst_hourly_basis") @db.VarChar(20)
+  walkInCommissionPct     Decimal  @default(0.00)  @db.Decimal(5, 2) @map("walk_in_commission_pct")
   updatedAt               DateTime @updatedAt      @map("updated_at")
   updatedBy               String?  @db.Uuid        @map("updated_by")
 
