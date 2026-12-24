@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import {
+  BookingStatus,
   ModerationAction,
   Prisma,
   Property,
@@ -22,8 +23,30 @@ export interface PublicPropertySearchParams {
   minPricePaise?: number;
   maxPricePaise?: number;
   availability?: { checkInAt: Date; checkOutAt: Date };
+  /** Only hotels whose minimum stay is at most this many hours (1 or 2). */
+  minHoursMax?: number;
   sort: PublicPropertySort;
 }
+
+/** Owner rate rules from PlatformSettings (plan §2): paise bounds + day/hourly ratio. */
+export interface RoomRateRules {
+  hourlyRateMinPaise: number;
+  hourlyRateMaxPaise: number;
+  dayToHourlyMinRatio: number;
+}
+
+export interface FutureBookingRow {
+  bookingRef: string;
+  checkInAt: Date;
+  checkOutAt: Date;
+  blockedUntil: Date;
+}
+
+export type RoomUpdateOutcome =
+  | { kind: 'updated'; room: RoomType }
+  | { kind: 'not_found' }
+  | { kind: 'below_out_of_order'; outOfOrderCount: number }
+  | { kind: 'clash'; peak: number; rows: FutureBookingRow[] };
 
 const ACTIVE_BOOKING_STATUSES = ['pending_payment', 'confirmed', 'checked_in'];
 
@@ -80,6 +103,65 @@ export class PropertiesRepository {
     const res = await this.prisma.roomType.updateMany({ where: { id: roomId, propertyId }, data });
     if (res.count === 0) return null;
     return this.prisma.roomType.findUnique({ where: { id: roomId } });
+  }
+
+  findRoomType(roomId: string, propertyId: string): Promise<RoomType | null> {
+    return this.prisma.roomType.findFirst({ where: { id: roomId, propertyId } });
+  }
+
+  /** Rate rules from the PlatformSettings singleton (upserting defaults on first read). */
+  async getRoomRateRules(): Promise<RoomRateRules> {
+    const s = await this.prisma.platformSettings.upsert({
+      where: { id: 'singleton' },
+      create: { id: 'singleton' },
+      update: {},
+    });
+    return {
+      hourlyRateMinPaise: s.hourlyRateMinPaise,
+      hourlyRateMaxPaise: s.hourlyRateMaxPaise,
+      dayToHourlyMinRatio: Number(s.dayToHourlyMinRatio),
+    };
+  }
+
+  /**
+   * Room edit with the room-count guard (plan §3.7). Under the same per-room-type
+   * advisory lock the booking paths take, so a booking can't slip in between
+   * the check and the update. When `newCount` lowers the count, the future
+   * active bookings ([checkInAt, blockedUntil) ending after `now`) are loaded
+   * and `guard(rows)` decides: return the clashing rows to refuse, or null.
+   */
+  async updateRoomTypeGuarded(
+    roomId: string,
+    propertyId: string,
+    data: Prisma.RoomTypeUpdateInput,
+    newCount: number | undefined,
+    now: Date,
+    guard: (rows: FutureBookingRow[], newCount: number) => { peak: number; clashes: FutureBookingRow[] } | null,
+  ): Promise<RoomUpdateOutcome> {
+    return this.prisma.$transaction(async (tx) => {
+      // Same key as bookings.repository lockRoomType().
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${roomId}::text, 0))`;
+      const room = await tx.roomType.findFirst({ where: { id: roomId, propertyId } });
+      if (!room) return { kind: 'not_found' as const };
+      if (newCount !== undefined && newCount < room.count) {
+        if (newCount < room.outOfOrderCount) {
+          return { kind: 'below_out_of_order' as const, outOfOrderCount: room.outOfOrderCount };
+        }
+        const rows = await tx.booking.findMany({
+          where: {
+            roomTypeId: roomId,
+            status: { in: ACTIVE_BOOKING_STATUSES as BookingStatus[] },
+            blockedUntil: { gt: now },
+          },
+          select: { bookingRef: true, checkInAt: true, checkOutAt: true, blockedUntil: true },
+          orderBy: { checkInAt: 'asc' },
+        });
+        const verdict = guard(rows, newCount);
+        if (verdict) return { kind: 'clash' as const, peak: verdict.peak, rows: verdict.clashes };
+      }
+      const updated = await tx.roomType.update({ where: { id: roomId }, data });
+      return { kind: 'updated' as const, room: updated };
+    });
   }
 
   findPhotos(propertyId: string): Promise<PropertyPhoto[]> {
@@ -141,18 +223,40 @@ export class PropertiesRepository {
       conditions.push(Prisma.sql`r.min_hourly_rate_paise <= ${params.maxPricePaise}`);
     }
 
+    if (params.minHoursMax != null) {
+      conditions.push(Prisma.sql`COALESCE(p.min_booking_hours, 3) <= ${params.minHoursMax}`);
+    }
+
     if (params.availability) {
+      // M11: a room type is free when the PEAK number of stays in use inside
+      // [checkIn, checkOut + this property's cleaning buffer) is below its
+      // sellable count (count − out of order, 0 when paused). Stays block
+      // [check_in_at, blocked_until). Ends sort before starts at the same
+      // instant, so back-to-back stays don't overlap (matches capacity.ts).
       const { checkInAt, checkOutAt } = params.availability;
       conditions.push(Prisma.sql`EXISTS (
         SELECT 1 FROM properties.room_types rt
         WHERE rt.property_id = p.id
-        AND rt.count > (
-          SELECT COUNT(*)::int FROM bookings.bookings b
-          WHERE b.room_type_id = rt.id
-          AND b.status::text IN (${Prisma.join(ACTIVE_BOOKING_STATUSES)})
-          AND b.check_in_at < ${checkOutAt}
-          AND b.check_out_at > ${checkInAt}
-        )
+        AND (CASE WHEN rt.is_paused THEN 0 ELSE rt.count - rt.out_of_order_count END) > COALESCE((
+          SELECT MAX(s.running) FROM (
+            SELECT SUM(ev.delta) OVER (ORDER BY ev.at, ev.delta) AS running
+            FROM (
+              SELECT GREATEST(b.check_in_at, ${checkInAt}::timestamp) AS at, 1 AS delta
+              FROM bookings.bookings b
+              WHERE b.room_type_id = rt.id
+              AND b.status::text IN (${Prisma.join(ACTIVE_BOOKING_STATUSES)})
+              AND b.check_in_at < ${checkOutAt}::timestamp + make_interval(mins => p.cleaning_buffer_minutes)
+              AND b.blocked_until > ${checkInAt}::timestamp
+              UNION ALL
+              SELECT LEAST(b.blocked_until, ${checkOutAt}::timestamp + make_interval(mins => p.cleaning_buffer_minutes)) AS at, -1 AS delta
+              FROM bookings.bookings b
+              WHERE b.room_type_id = rt.id
+              AND b.status::text IN (${Prisma.join(ACTIVE_BOOKING_STATUSES)})
+              AND b.check_in_at < ${checkOutAt}::timestamp + make_interval(mins => p.cleaning_buffer_minutes)
+              AND b.blocked_until > ${checkInAt}::timestamp
+            ) ev
+          ) s
+        ), 0)
       )`);
     }
 

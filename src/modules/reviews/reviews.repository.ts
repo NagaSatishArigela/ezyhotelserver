@@ -320,6 +320,8 @@ export class ReviewsRepository {
              b.checked_out_at AS "checkoutAt"
       FROM bookings.bookings b
       WHERE b.status = 'completed'::"bookings"."BookingStatus"
+        -- M11: walk-in guests have no app account, so no review window.
+        AND b.guest_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM reviews.reviews r WHERE r.booking_id = b.id)
         AND b.checked_out_at + INTERVAL '2 hours' <= NOW()
     `;

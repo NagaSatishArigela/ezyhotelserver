@@ -186,6 +186,7 @@ describe('GET /properties/public (M4 search/filter/sort)', () => {
         bookingType: BookingType.hourly,
         checkInAt,
         checkOutAt,
+        blockedUntil: checkOutAt,
         durationHours: 3,
         guestCount: 1,
         baseAmountPaise: 300000,

@@ -9,6 +9,7 @@ import { PaymentsService } from './payments.service';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInDto } from './dto/check-in.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import { ExtendHoursDto, VerifyExtensionDto } from './dto/extend-booking.dto';
 import { VerifyPaymentDto } from './dto/verify-payment.dto';
 
 @ApiTags('Bookings')
@@ -82,5 +83,39 @@ export class BookingsController {
   @Post(':id/cancel')
   cancel(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: CancelBookingDto) {
     return this.bookings.cancel(id, user.id, dto);
+  }
+
+  @ApiOperation({ summary: 'Price extra hours for my booking (capped) and check the room is free' })
+  @Post(':id/extend/quote')
+  extendQuote(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: ExtendHoursDto) {
+    return this.payments.quoteExtension(id, user.id, dto.hours);
+  }
+
+  @ApiOperation({ summary: 'Create a gateway order for extra hours (free extensions apply at once)' })
+  @Throttle({ strict: { limit: 10, ttl: 60_000 } })
+  @Post(':id/extend/order')
+  extendOrder(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: ExtendHoursDto) {
+    return this.payments.createExtensionOrder(id, user.id, dto.hours);
+  }
+
+  @ApiOperation({ summary: 'Sandbox only: simulate the checkout widget signing an extension payment' })
+  @Post(':id/extend/simulate')
+  simulateExtension(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: JwtPayload,
+    @Body('orderId') orderId: string,
+  ) {
+    return this.payments.simulateExtensionCheckout(id, user.id, orderId);
+  }
+
+  @ApiOperation({ summary: 'Verify the extension payment and apply the extra hours' })
+  @Throttle({ strict: { limit: 10, ttl: 60_000 } })
+  @Post(':id/extend/verify')
+  extendVerify(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: VerifyExtensionDto,
+  ) {
+    return this.payments.verifyExtension(id, user.id, dto);
   }
 }

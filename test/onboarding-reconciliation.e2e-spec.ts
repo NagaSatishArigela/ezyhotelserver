@@ -159,13 +159,16 @@ describe('Onboarding reconciliation (e2e)', () => {
       .post('/bookings').set('Authorization', `Bearer ${guestToken}`)
       .send({
         propertyId: pid, roomTypeId, bookingType: 'hourly',
-        checkInAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+        // M11: app check-in on the hour/half hour inside 06:00–22:00 IST → tomorrow 12:00 IST.
+        checkInAt: new Date(
+          `${new Date(Date.now() + 330 * 60 * 1000 + 24 * 3600 * 1000).toISOString().slice(0, 10)}T06:30:00.000Z`,
+        ).toISOString(),
         durationHours: 2, guestCount: 2, guestName: 'Ravi Nair', guestPhone: '9876543210',
       })
       .expect(201);
     expect(booking.body.bookingRef).toBeTruthy();
     expect(booking.body.guestName).toBe('Ravi Nair');
-    expect(booking.body.totalAmountPaise).toBe(118000); // 500*2 + 18% GST = ₹1180
+    expect(booking.body.totalAmountPaise).toBe(105000); // ₹500×2 + 5 % GST (day price ₹3,000 ≤ ₹7,500) = ₹1,050
   });
 
   it('rejects submit without a fire-safety certificate (400, step 5)', async () => {

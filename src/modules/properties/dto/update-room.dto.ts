@@ -15,18 +15,21 @@ export class UpdateRoomDto {
   @Max(500)
   count?: number;
 
-  @ApiPropertyOptional({ description: 'Hourly rate in rupees', minimum: 100, maximum: 100000 })
+  // M11 rate rules (hourly ₹100–₹5,000, full day ≥ 4× hourly) come from
+  // PlatformSettings and are enforced by the service (validateRates), so a
+  // super-admin change applies without a deploy. These are sanity bounds only.
+  @ApiPropertyOptional({ description: 'Hourly rate in rupees (platform rule: ₹100–₹5,000 by default)', minimum: 1, maximum: 100000 })
   @IsOptional()
   @IsInt()
-  @Min(100)
+  @Min(1)
   @Max(100000)
   hourlyRate?: number;
 
-  @ApiPropertyOptional({ description: 'Full-day rate in rupees', minimum: 500, maximum: 500000 })
+  @ApiPropertyOptional({ description: 'Full-day price in rupees (platform rule: at least 4× the hourly rate)', minimum: 1, maximum: 1000000 })
   @IsOptional()
   @IsInt()
-  @Min(500)
-  @Max(500000)
+  @Min(1)
+  @Max(1000000)
   fulldayRate?: number;
 
   @ApiPropertyOptional({ minimum: 1, maximum: 20 })

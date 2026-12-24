@@ -141,6 +141,10 @@ describe(PublicPropertiesService.name, () => {
             primaryImageUrl: 'https://example.com/photo.jpg',
             startingHourlyRatePaise: 50000,
             startingFulldayRatePaise: 350000,
+            // From ₹1,500 for the hotel minimum of 3 h (nonac 3 × ₹500, under its ₹3,500 cap).
+            minStayHours: 3,
+            fromPricePaise: 150000,
+            fromHours: 3,
           }),
         ],
         total: 1,
@@ -164,6 +168,32 @@ describe(PublicPropertiesService.name, () => {
           startingFulldayRatePaise: null,
         }),
       );
+    });
+
+    it('caps the "from" price at the day price and skips paused room types', async () => {
+      repo.searchApproved.mockResolvedValue({ ids: ['prop-1'], total: 1 });
+      repo.findManyByIdsOrdered.mockResolvedValue([buildProperty({ minBookingHours: 3 })]);
+      repo.findRoomTypesForProperties.mockResolvedValue([
+        buildRoomType({ hourlyRatePaise: 10000, fulldayRatePaise: 20000 }), // 3 h capped at ₹200
+        buildRoomType({ id: 'room-2', hourlyRatePaise: 1000, fulldayRatePaise: 100000, isPaused: true }),
+      ]);
+      repo.findPrimaryPhotosForProperties.mockResolvedValue([]);
+
+      const result = await service.list(buildQuery());
+
+      expect(result.items[0]).toEqual(expect.objectContaining({ fromPricePaise: 20000, fromHours: 3 }));
+    });
+
+    it('prices full-day-only properties for 24 hours and passes the short-stay filter through', async () => {
+      repo.searchApproved.mockResolvedValue({ ids: ['prop-1'], total: 1 });
+      repo.findManyByIdsOrdered.mockResolvedValue([buildProperty({ bookingPolicy: BookingPolicy.fullday })]);
+      repo.findRoomTypesForProperties.mockResolvedValue([buildRoomType({ hourlyRatePaise: null, fulldayRatePaise: 300000 })]);
+      repo.findPrimaryPhotosForProperties.mockResolvedValue([]);
+
+      const result = await service.list(buildQuery({ minHoursMax: 2 }));
+
+      expect(repo.searchApproved).toHaveBeenCalledWith(expect.objectContaining({ minHoursMax: 2 }));
+      expect(result.items[0]).toEqual(expect.objectContaining({ fromPricePaise: 300000, fromHours: 24 }));
     });
 
     it('applies pagination offsets for page > 1', async () => {

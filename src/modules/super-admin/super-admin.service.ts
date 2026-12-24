@@ -72,7 +72,27 @@ export class SuperAdminService {
     return this.repo.getSettings();
   }
 
-  updateSettings(dto: UpdateSettingsDto, callerId: string): Promise<PlatformSettings> {
+  /**
+   * Cross-field rules are checked against the values that will be saved
+   * (the update merged over the current settings): hourly min ≤ max and the
+   * low GST rate ≤ the high one.
+   */
+  async updateSettings(dto: UpdateSettingsDto, callerId: string): Promise<PlatformSettings> {
+    const touchesRates = dto.hourlyRateMinPaise !== undefined || dto.hourlyRateMaxPaise !== undefined;
+    const touchesGst = dto.gstLowPct !== undefined || dto.gstHighPct !== undefined;
+    if (touchesRates || touchesGst) {
+      const current = await this.repo.getSettings();
+      const min = dto.hourlyRateMinPaise ?? current.hourlyRateMinPaise;
+      const max = dto.hourlyRateMaxPaise ?? current.hourlyRateMaxPaise;
+      if (min > max) {
+        throw new BadRequestException('hourlyRateMinPaise cannot be more than hourlyRateMaxPaise.');
+      }
+      const low = dto.gstLowPct ?? Number(current.gstLowPct);
+      const high = dto.gstHighPct ?? Number(current.gstHighPct);
+      if (low > high) {
+        throw new BadRequestException('gstLowPct cannot be more than gstHighPct.');
+      }
+    }
     return this.repo.updateSettings({
       ...dto,
       updatedBy: callerId,

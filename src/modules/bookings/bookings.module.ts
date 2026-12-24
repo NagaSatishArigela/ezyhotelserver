@@ -15,6 +15,9 @@ import { BookingsService } from './bookings.service';
 import { MyBookingsController } from './my-bookings.controller';
 import { OwnerBookingsController } from './owner-bookings.controller';
 import { PaymentsService } from './payments.service';
+import { PricingController } from './pricing/pricing.controller';
+import { PricingService } from './pricing/pricing.service';
+import { PublicBookingsController } from './public-bookings.controller';
 
 @Module({
   imports: [AuthModule],
@@ -25,6 +28,8 @@ import { PaymentsService } from './payments.service';
     OwnerBookingsController,
     AdminBookingsController,
     AdminAnomaliesController,
+    PricingController,
+    PublicBookingsController,
   ],
   providers: [
     BookingsService,
@@ -36,7 +41,8 @@ import { PaymentsService } from './payments.service';
     AdminAnomaliesService,
     AnomaliesRepository,
     AnomalyDetectionScheduler,
+    PricingService,
   ],
-  exports: [BookingsRepository],
+  exports: [BookingsRepository, PricingService],
 })
 export class BookingsModule {}
