@@ -22,7 +22,14 @@ import { SandboxPaymentGateway } from './gateway/sandbox-payment-gateway';
       provide: PAYMENT_GATEWAY,
       inject: [ConfigService],
       useFactory: (config: ConfigService): PaymentGateway => {
-        const provider = config.get<string>('PAYMENT_PROVIDER') ?? 'sandbox';
+        const isProduction = config.get<string>('NODE_ENV') === 'production';
+        const configured = config.get<string>('PAYMENT_PROVIDER');
+        // Fail closed: production never falls back to the sandbox, which
+        // confirms bookings without taking any money.
+        if (isProduction && (!configured || configured === 'sandbox')) {
+          throw new Error('PAYMENT_PROVIDER must be a real gateway in production (sandbox is not allowed)');
+        }
+        const provider = configured ?? 'sandbox';
         switch (provider) {
           case 'sandbox': {
             const secret = config.get<string>('SANDBOX_PAYMENT_SECRET') ?? 'sandbox_dev_secret';

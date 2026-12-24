@@ -21,12 +21,17 @@ import { SupportModule } from './modules/support/support.module';
 import { UploadsModule } from './modules/uploads/uploads.module';
 import { PlatformModule } from './modules/platform/platform.module';
 import { FinanceModule } from './modules/finance/finance.module';
+import { TeamModule } from './modules/team/team.module';
+import { validateEnv } from './common/config/env.validation';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: ['.env.local', '.env'],
+      // Fail closed: refuse to boot in production with sandbox payments,
+      // placeholder secrets, a short ENCRYPTION_KEY, etc.
+      validate: validateEnv,
     }),
     ScheduleModule.forRoot(),
     // The ONLY inter-domain communication mechanism in the modular monolith.
@@ -70,6 +75,7 @@ import { FinanceModule } from './modules/finance/finance.module';
     SuperAdminModule,
     SupportModule,
     UploadsModule,
+    TeamModule,
   ],
   providers: [
     {

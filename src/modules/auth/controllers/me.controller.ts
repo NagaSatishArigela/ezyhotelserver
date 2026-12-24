@@ -25,6 +25,14 @@ export class MeController {
     return this.authService.getProfile(request.user as JwtPayload);
   }
 
+  @ApiOperation({ summary: 'Every property the user can work on, with their role there' })
+  @ApiOkResponse({ description: '[{ id, name, city, status, role, submissionRef, isActive }]' })
+  @ApiUnauthorizedResponse({ description: 'Missing or invalid access token' })
+  @Get('me/properties')
+  properties(@Req() request: MeRequest) {
+    return this.authService.listMyProperties(request.user as JwtPayload);
+  }
+
   @ApiOperation({ summary: 'Get current user capabilities for onboarding and admin flows' })
   @ApiOkResponse({ description: 'User capabilities returned' })
   @ApiUnauthorizedResponse({ description: 'Missing or invalid access token' })
