@@ -23,6 +23,7 @@ import { PlatformModule } from './modules/platform/platform.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { TeamModule } from './modules/team/team.module';
 import { validateEnv } from './common/config/env.validation';
+import { DeskModule } from './modules/desk/desk.module';
 
 @Module({
   imports: [
@@ -69,6 +70,7 @@ import { validateEnv } from './common/config/env.validation';
     PropertiesModule,
     NotificationsModule,
     BookingsModule,
+    DeskModule,
     DisputesModule,
     ReviewsModule,
     PayoutsModule,

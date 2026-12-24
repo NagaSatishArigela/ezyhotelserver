@@ -5,9 +5,17 @@ import { PropertyRoles } from '../auth/decorators/property-roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PropertyRoleGuard } from '../auth/guards/property-role.guard';
 import { BookingsService } from './bookings.service';
-import { ListBookingsQueryDto } from './dto/list-bookings-query.dto';
 import { OwnerAnalyticsQueryDto } from './dto/owner-analytics-query.dto';
 
+/**
+ * Owner-only booking analytics.
+ *
+ * M11: `GET :propertyId/bookings` (status/source/q/date filters),
+ * `GET :propertyId/bookings/:bookingId` (detail) and `GET :propertyId/dashboard`
+ * moved to DeskBookingsController (src/modules/desk) so owners, managers and
+ * staff share them; the dashboard there hides revenue from managers unless the
+ * owner turned on managersSeeRevenue.
+ */
 @ApiTags('Bookings')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, PropertyRoleGuard)
@@ -15,21 +23,7 @@ import { OwnerAnalyticsQueryDto } from './dto/owner-analytics-query.dto';
 export class OwnerBookingsController {
   constructor(private readonly bookings: BookingsService) {}
 
-  @ApiOperation({ summary: "Read-only list of a property's bookings" })
-  @PropertyRoles(PropertyRole.OWNER)
-  @Get(':propertyId/bookings')
-  list(@Param('propertyId', ParseUUIDPipe) propertyId: string, @Query() query: ListBookingsQueryDto) {
-    return this.bookings.listPropertyBookings(propertyId, query.page, query.limit);
-  }
-
-  @ApiOperation({ summary: "Owner dashboard headline stats for a property" })
-  @PropertyRoles(PropertyRole.OWNER)
-  @Get(':propertyId/dashboard')
-  dashboard(@Param('propertyId', ParseUUIDPipe) propertyId: string) {
-    return this.bookings.getOwnerDashboard(propertyId);
-  }
-
-  @ApiOperation({ summary: "Owner analytics (revenue/mix) over a look-back window" })
+  @ApiOperation({ summary: 'Owner analytics (revenue/mix) over a look-back window' })
   @PropertyRoles(PropertyRole.OWNER)
   @Get(':propertyId/analytics')
   analytics(
