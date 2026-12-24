@@ -21,6 +21,7 @@ import { SupportModule } from './modules/support/support.module';
 import { UploadsModule } from './modules/uploads/uploads.module';
 import { PlatformModule } from './modules/platform/platform.module';
 import { FinanceModule } from './modules/finance/finance.module';
+import { DeskModule } from './modules/desk/desk.module';
 
 @Module({
   imports: [
@@ -64,6 +65,7 @@ import { FinanceModule } from './modules/finance/finance.module';
     PropertiesModule,
     NotificationsModule,
     BookingsModule,
+    DeskModule,
     DisputesModule,
     ReviewsModule,
     PayoutsModule,

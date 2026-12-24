@@ -1,0 +1,903 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
+import {
+  AnomalyEntityType,
+  AnomalySeverity,
+  Booking,
+  BookingSource,
+  BookingStatus,
+  BookingType,
+  DeskPayment,
+  DeskPaymentMethod,
+  ExtensionActor,
+  FormCStatus,
+  GlobalRole,
+  LedgerAccount,
+  LedgerDirection,
+  PaymentStatus,
+  Prisma,
+  PropertyStatus,
+  RoomType,
+} from '@prisma/client';
+import { DOMAIN_EVENTS } from '../../common/events/domain-events';
+import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
+import { istTimeLabel } from '../../common/time/ist';
+import { PrismaService } from '../database/prisma.service';
+import { LedgerLeg, LedgerService } from '../finance/ledger.service';
+import {
+  ACTIVE_STATUSES,
+  BookingConflictError,
+  BookingsRepository,
+  blockedIntervals,
+  lockRoomType,
+  withSerializableRetry,
+} from '../bookings/bookings.repository';
+import { longestStayFrom, peakConcurrent, sellableRooms } from '../bookings/capacity';
+import { PricingError, Quote } from '../bookings/pricing/pricing';
+import { PricingConfig, PricingService } from '../bookings/pricing/pricing.service';
+import {
+  DeskLeg,
+  OUT_OF_ORDER_LOOKAHEAD_HOURS,
+  checkInHistory,
+  checkInTimingError,
+  checkoutHistory,
+  deskSaleLegs,
+  earlyCheckoutMessage,
+  floorToMinute,
+  idLabel,
+  inr,
+  maskGuestId,
+  maxGuestsAtCheckIn,
+  normaliseFormCRef,
+  noShowTooEarlyMessage,
+  noteError,
+  noteLabel,
+  NoteCategoryValue,
+  outOfOrderError,
+  pauseBlockedMessage,
+  reasonError,
+  reinstateOverbookMessage,
+  reversalLegs,
+  roomTypeName,
+  stayHoursError,
+  stayLabel,
+  trimRoomNumber,
+  validateGuestDetails,
+  validateWalkInGuest,
+} from './desk-rules';
+import { DeskActor, DeskRepository } from './desk.repository';
+import {
+  DeskCheckInDto,
+  DeskCheckOutDto,
+  DeskExtendDto,
+  DeskNoteDto,
+  DeskOptionalReasonDto,
+  DeskWalkInDto,
+  OutOfOrderDto,
+} from './dto/desk.dto';
+
+const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+/** Walk-ins: largest party when the room type has no max occupancy set. */
+const DEFAULT_WALK_IN_MAX_GUESTS = 4;
+const DEFAULT_MIN_BOOKING_HOURS = 3;
+const MISUSE_FLAG = 'walk_in_after_app_booking';
+const REFRESH_MESSAGE = 'This booking was just updated by someone else. Refresh and try again.';
+const BUSY_MESSAGE = 'Another desk action just changed this room type. Try again.';
+
+type AuthUser = { id: string; globalRole: GlobalRole };
+
+function toLedgerLegs(legs: DeskLeg[]): LedgerLeg[] {
+  return legs.map((l) => ({
+    account: l.account as LedgerAccount,
+    direction: l.direction as LedgerDirection,
+    amountPaise: l.amountPaise,
+    memo: l.memo,
+  }));
+}
+
+function methodLabel(m: DeskPaymentMethod): string {
+  return m === DeskPaymentMethod.cash ? 'cash' : m === DeskPaymentMethod.hotel_upi ? 'hotel UPI' : 'hotel card';
+}
+
+/**
+ * State-changing front-desk actions (M11 contract, "Owner / desk endpoints").
+ * Each action re-reads the booking scoped to the route's property, changes it
+ * with a status-guarded update and writes one BookingActivity row in the same
+ * transaction.
+ */
+@Injectable()
+export class DeskActionsService {
+  private readonly logger = new Logger(DeskActionsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly repo: DeskRepository,
+    private readonly bookingsRepo: BookingsRepository,
+    private readonly pricing: PricingService,
+    private readonly ledger: LedgerService,
+    private readonly events: TypedEventEmitter,
+  ) {}
+
+  // -------------------------------------------------------------------------
+  // Check-in / check-out / no-show / reinstate
+  // -------------------------------------------------------------------------
+
+  async checkIn(propertyId: string, bookingId: string, dto: DeskCheckInDto, user: AuthUser) {
+    const actor = await this.repo.actor(user);
+    const property = await this.repo.propertyOrThrow(propertyId);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+
+    if (booking.status === BookingStatus.checked_in) {
+      throw new ConflictException(
+        booking.roomNumber ? `This guest is already checked in to room ${booking.roomNumber}.` : 'This guest is already checked in.',
+      );
+    }
+    if (booking.status === BookingStatus.no_show) {
+      throw new ConflictException('This booking was marked as a no-show. Reinstate it first if the guest has arrived.');
+    }
+    if (booking.status === BookingStatus.pending_payment || booking.paymentStatus !== PaymentStatus.success) {
+      throw new ConflictException('This booking is not paid yet. Ask the guest to pay in the app before check-in.');
+    }
+    if (booking.status !== BookingStatus.confirmed) {
+      throw new ConflictException('This booking cannot be checked in.');
+    }
+    if (dto.qrCode) {
+      if (!booking.qrCode) throw new ConflictException('This QR was already used.');
+      if (booking.qrCode !== dto.qrCode) throw new ConflictException('This QR does not match this booking.');
+    }
+
+    const now = new Date();
+    const reinstated = await this.repo.wasReinstated(booking.id);
+    const timing = checkInTimingError(booking, now, reinstated);
+    if (timing) throw new ConflictException(timing);
+
+    const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
+    const maxGuests = maxGuestsAtCheckIn(booking.guestCount, rt.maxOccupancy);
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await this.repo.lockRoomNumbers(tx, propertyId);
+      const room = trimRoomNumber(dto.roomNumber);
+      const roomTakenBy = room ? await this.repo.roomTakenBy(tx, propertyId, room, booking.id) : null;
+      const v = validateGuestDetails(dto, { requireGuestId: property.requireGuestId, maxGuests, roomTakenBy });
+      if ('error' in v) {
+        throw v.conflict ? new ConflictException(v.error) : new BadRequestException(v.error);
+      }
+      const d = v.value;
+      const res = await tx.booking.updateMany({
+        where: { id: booking.id, propertyId, status: BookingStatus.confirmed },
+        data: {
+          status: BookingStatus.checked_in,
+          checkedInAt: now,
+          checkedInByUserId: actor.id,
+          qrCode: null, // a QR is single-use: never valid again after check-in
+          roomNumber: d.roomNumber,
+          guestIdType: d.guestIdType,
+          guestIdLast4Encrypted: this.repo.encryptLast4(d.guestIdLast4),
+          nationality: d.nationality,
+          guestCount: d.guestCount,
+          formCStatus: d.formCStatus as FormCStatus,
+        },
+      });
+      if (res.count === 0) throw new ConflictException(REFRESH_MESSAGE);
+      await this.repo.activity(tx, booking, actor, 'checked_in', checkInHistory(d));
+      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    });
+
+    if (updated.guestId) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_CHECKED_IN, {
+        bookingId: updated.id,
+        bookingRef: updated.bookingRef,
+        hotelId: updated.propertyId,
+        ownerId: updated.ownerId,
+        roomId: updated.roomTypeId,
+        guestUserId: updated.guestId,
+        at: now.toISOString(),
+      });
+    }
+    return this.repo.view(updated, roomTypeName(rt.type), true);
+  }
+
+  async checkOut(propertyId: string, bookingId: string, dto: DeskCheckOutDto, user: AuthUser) {
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    if (booking.status !== BookingStatus.checked_in) {
+      throw new ConflictException('This guest is not checked in.');
+    }
+    const now = new Date();
+    const early = earlyCheckoutMessage(booking.guestName, booking.checkOutAt, now);
+    if (early && dto.early !== true) {
+      throw new ConflictException({ statusCode: 409, code: 'early_checkout', message: early });
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.booking.updateMany({
+        where: { id: booking.id, propertyId, status: BookingStatus.checked_in },
+        data: { status: BookingStatus.completed, checkedOutAt: now, checkedOutByUserId: actor.id },
+      });
+      if (res.count === 0) throw new ConflictException(REFRESH_MESSAGE);
+      await this.repo.activity(tx, booking, actor, 'checked_out', checkoutHistory(booking.checkOutAt, now));
+      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    });
+
+    if (updated.guestId) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_CHECKED_OUT, {
+        bookingId: updated.id,
+        bookingRef: updated.bookingRef,
+        hotelId: updated.propertyId,
+        ownerId: updated.ownerId,
+        roomId: updated.roomTypeId,
+        guestUserId: updated.guestId,
+        at: now.toISOString(),
+      });
+    }
+    return this.repo.view(updated, await this.typeName(propertyId, updated.roomTypeId));
+  }
+
+  async noShow(propertyId: string, bookingId: string, dto: DeskOptionalReasonDto, user: AuthUser) {
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    if (booking.status !== BookingStatus.confirmed) {
+      throw new ConflictException('Only a confirmed booking that has not checked in can be marked as a no-show.');
+    }
+    const now = new Date();
+    const tooEarly = noShowTooEarlyMessage(booking.checkInAt, now);
+    if (tooEarly) throw new ConflictException(tooEarly);
+    const why = (dto.reason ?? '').trim();
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.booking.updateMany({
+        where: { id: booking.id, propertyId, status: BookingStatus.confirmed },
+        data: { status: BookingStatus.no_show, noShowAt: now },
+      });
+      if (res.count === 0) throw new ConflictException(REFRESH_MESSAGE);
+      await this.repo.activity(tx, booking, actor, 'no_show', `Marked no-show${why ? ` · ${why}` : ''}`);
+      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    });
+
+    if (updated.guestId) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_NO_SHOW, {
+        bookingId: updated.id,
+        bookingRef: updated.bookingRef,
+        hotelId: updated.propertyId,
+        ownerId: updated.ownerId,
+        guestUserId: updated.guestId,
+        reason: why || 'Marked as a no-show by the hotel desk.',
+      });
+    }
+    return this.repo.view(updated, await this.typeName(propertyId, updated.roomTypeId));
+  }
+
+  async reinstate(propertyId: string, bookingId: string, reason: string, user: AuthUser) {
+    const reasonErr = reasonError(reason);
+    if (reasonErr) throw new BadRequestException(reasonErr);
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    if (booking.status !== BookingStatus.no_show) {
+      throw new ConflictException('Only a no-show can be reinstated.');
+    }
+    const now = new Date();
+    if (now >= booking.checkOutAt) {
+      throw new ConflictException('This stay has already ended. Make a new booking instead.');
+    }
+    const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
+    const typeName = roomTypeName(rt.type);
+
+    const updated = await this.serializable(async (tx) => {
+      await lockRoomType(tx, rt.id);
+      const fresh = await tx.roomType.findUnique({ where: { id: rt.id } });
+      const sellable = sellableRooms(fresh ?? rt);
+      const start = booking.checkInAt > now ? booking.checkInAt : now;
+      const intervals = await blockedIntervals(tx, rt.id, start, booking.blockedUntil, booking.id);
+      if (peakConcurrent(intervals, start, booking.blockedUntil) >= sellable) {
+        throw new ConflictException(reinstateOverbookMessage(typeName, booking.checkOutAt));
+      }
+      const res = await tx.booking.updateMany({
+        where: { id: booking.id, propertyId, status: BookingStatus.no_show },
+        data: { status: BookingStatus.confirmed, noShowAt: null },
+      });
+      if (res.count === 0) throw new ConflictException(REFRESH_MESSAGE);
+      await this.repo.activity(tx, booking, actor, 'reinstated', `Reinstated · ${reason.trim()}`);
+      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    });
+    // TODO(notifications): the prototype says "The owner is notified" — no
+    // owner-alert event exists yet; the History row is the audit trail.
+    return this.repo.view(updated, typeName);
+  }
+
+  // -------------------------------------------------------------------------
+  // Cancel and refund
+  // -------------------------------------------------------------------------
+
+  async cancel(propertyId: string, bookingId: string, reason: string, user: AuthUser) {
+    const reasonErr = reasonError(reason);
+    if (reasonErr) throw new BadRequestException(reasonErr);
+    const why = reason.trim();
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    const now = new Date();
+    const typeName = await this.typeName(propertyId, booking.roomTypeId);
+
+    if (booking.source === BookingSource.walk_in) {
+      return this.cancelWalkIn(booking, why, actor, now, typeName);
+    }
+
+    const cancellable: BookingStatus[] = [BookingStatus.confirmed, BookingStatus.pending_payment];
+    if (!cancellable.includes(booking.status)) {
+      throw new ConflictException('This booking can no longer be cancelled.');
+    }
+    // Owner/manager "Cancel and refund" refunds in full (contract). The gateway
+    // refund itself is still a TODO in sandbox, same as the guest cancel.
+    const refundAmountPaise = booking.paymentStatus === PaymentStatus.success ? booking.totalAmountPaise : 0;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.booking.updateMany({
+        where: { id: booking.id, propertyId, status: { in: cancellable } },
+        data: {
+          status: BookingStatus.cancelled,
+          cancelledAt: now,
+          cancelledBy: `staff:${actor.id}`,
+          cancelReason: why,
+          refundAmountPaise,
+        },
+      });
+      if (res.count === 0) throw new ConflictException('This booking can no longer be cancelled.');
+      await this.repo.activity(
+        tx,
+        booking,
+        actor,
+        'cancelled',
+        refundAmountPaise > 0 ? `Cancelled and refunded ${inr(refundAmountPaise)} · ${why}` : `Cancelled · ${why}`,
+      );
+      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    });
+
+    if (updated.guestId) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_CANCELLED, {
+        bookingId: updated.id,
+        bookingRef: updated.bookingRef,
+        hotelId: updated.propertyId,
+        ownerId: updated.ownerId,
+        guestUserId: updated.guestId,
+        reason: why,
+        refundAmountPaise,
+      });
+    }
+    return this.repo.view(updated, typeName);
+  }
+
+  /**
+   * Cancel a walk-in: undo every ledger leg posted for it (netted per account)
+   * and record negative desk-payment rows so the shift's cash/UPI/card totals
+   * show the money handed back.
+   */
+  private async cancelWalkIn(booking: Booking, why: string, actor: DeskActor, now: Date, typeName: string) {
+    const cancellable: BookingStatus[] = [BookingStatus.checked_in, BookingStatus.confirmed];
+    if (!cancellable.includes(booking.status)) {
+      throw new ConflictException('This walk-in can no longer be cancelled.');
+    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const payments = await tx.deskPayment.findMany({ where: { bookingId: booking.id, propertyId: booking.propertyId } });
+      const byMethod = new Map<DeskPaymentMethod, number>();
+      for (const p of payments) byMethod.set(p.method, (byMethod.get(p.method) ?? 0) + p.amountPaise);
+      const refundPaise = [...byMethod.values()].reduce((s, v) => s + Math.max(0, v), 0);
+
+      const res = await tx.booking.updateMany({
+        where: { id: booking.id, propertyId: booking.propertyId, status: { in: cancellable } },
+        data: {
+          status: BookingStatus.cancelled,
+          cancelledAt: now,
+          cancelledBy: `staff:${actor.id}`,
+          cancelReason: why,
+          refundAmountPaise: refundPaise,
+          paymentStatus: refundPaise > 0 ? PaymentStatus.refunded : booking.paymentStatus,
+        },
+      });
+      if (res.count === 0) throw new ConflictException('This walk-in can no longer be cancelled.');
+
+      for (const [method, amount] of byMethod) {
+        if (amount <= 0) continue;
+        await tx.deskPayment.create({
+          data: {
+            bookingId: booking.id,
+            propertyId: booking.propertyId,
+            method,
+            amountPaise: -amount,
+            reference: 'Refund on cancel',
+            takenByUserId: actor.id,
+            takenByName: actor.name,
+          },
+        });
+      }
+
+      const posted = await tx.ledgerEntry.findMany({
+        where: {
+          refType: 'booking',
+          refId: booking.id,
+          account: { in: [LedgerAccount.hotel_collected, LedgerAccount.owner_payable, LedgerAccount.platform_commission] },
+        },
+        select: { account: true, direction: true, amountPaise: true },
+      });
+      const legs = reversalLegs(posted, `Walk-in cancelled: ${booking.bookingRef}`);
+      if (legs.length >= 2) {
+        await this.ledger.post(
+          { txnRef: `WALKIN-CANCEL-${booking.bookingRef}`, refType: 'booking', refId: booking.id, legs: toLedgerLegs(legs) },
+          tx,
+        );
+      }
+      await this.repo.activity(
+        tx,
+        booking,
+        actor,
+        'cancelled',
+        refundPaise > 0 ? `Walk-in cancelled · ${inr(refundPaise)} handed back · ${why}` : `Walk-in cancelled · ${why}`,
+      );
+      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    });
+    return this.repo.view(updated, typeName);
+  }
+
+  // -------------------------------------------------------------------------
+  // Notes and Form C
+  // -------------------------------------------------------------------------
+
+  async addNote(propertyId: string, bookingId: string, dto: DeskNoteDto, user: AuthUser) {
+    const err = noteError(dto.text, dto.category);
+    if (err) throw new BadRequestException(err);
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    const category = dto.category as NoteCategoryValue;
+    return this.prisma.$transaction(async (tx) => {
+      const note = await tx.bookingNote.create({
+        data: {
+          bookingId: booking.id,
+          propertyId,
+          category,
+          text: dto.text.trim(),
+          byUserId: actor.id,
+          byName: actor.name,
+        },
+      });
+      await this.repo.activity(tx, booking, actor, 'note_added', `Added ${noteLabel(category)} note`);
+      return note;
+    });
+  }
+
+  async recordFormC(propertyId: string, bookingId: string, formCRef: string, user: AuthUser) {
+    const ref = normaliseFormCRef(formCRef);
+    if ('error' in ref) throw new BadRequestException(ref.error);
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    if (booking.formCStatus === FormCStatus.not_needed) {
+      throw new ConflictException('Form C is needed only for foreign guests.');
+    }
+    const wasFiled = booking.formCStatus === FormCStatus.filed;
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.booking.update({
+        where: { id: booking.id },
+        data: { formCStatus: FormCStatus.filed, formCRef: ref.value },
+      });
+      await this.repo.activity(
+        tx,
+        booking,
+        actor,
+        'form_c_filed',
+        wasFiled ? `Form C reference changed to ${ref.value}` : `Form C submitted · ${ref.value}`,
+      );
+      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    });
+    return this.repo.view(updated, await this.typeName(propertyId, updated.roomTypeId), true);
+  }
+
+  // -------------------------------------------------------------------------
+  // Extensions at the desk
+  // -------------------------------------------------------------------------
+
+  async extendQuote(propertyId: string, bookingId: string, hours: number) {
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    const property = await this.repo.propertyOrThrow(propertyId);
+    const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
+    const cfg = await this.pricing.getConfig();
+    const q = await this.priceExtension(booking, rt, cfg, hours);
+    const newCheckOutAt = new Date(booking.checkOutAt.getTime() + hours * HOUR_MS);
+    const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
+    const intervals = await blockedIntervals(this.prisma, rt.id, booking.checkOutAt, newBlockedUntil, booking.id);
+    const sellable = sellableRooms(rt);
+    const available = peakConcurrent(intervals, booking.checkOutAt, newBlockedUntil) < sellable;
+    const remaining = cfg.maxStayDays * 24 - booking.durationHours;
+    const maxHoursAvailable = longestStayFrom(intervals, sellable, booking.checkOutAt, property.cleaningBufferMinutes, remaining);
+    return {
+      ...q,
+      available,
+      currentCheckOutAt: booking.checkOutAt,
+      newCheckOutAt,
+      maxHoursAvailable,
+      message: available
+        ? null
+        : maxHoursAvailable > 0
+          ? `Another guest has this ${roomTypeName(rt.type)} after ${istTimeLabel(new Date(booking.checkOutAt.getTime() + maxHoursAvailable * HOUR_MS))}. You can extend by up to ${maxHoursAvailable} h.`
+          : `No ${roomTypeName(rt.type)} is free after ${istTimeLabel(booking.checkOutAt)}, so this stay can’t be extended.`,
+    };
+  }
+
+  async extend(propertyId: string, bookingId: string, dto: DeskExtendDto, user: AuthUser) {
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    const property = await this.repo.propertyOrThrow(propertyId);
+    const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
+    const cfg = await this.pricing.getConfig();
+    const q = await this.priceExtension(booking, rt, cfg, dto.hours);
+    if (q.totalPaise > 0 && !dto.payment?.method) {
+      throw new BadRequestException('Pick how the guest paid: cash, the hotel’s UPI or the hotel’s card machine.');
+    }
+    const typeName = roomTypeName(rt.type);
+    const newHours = booking.durationHours + dto.hours;
+    const newCheckOutAt = new Date(booking.checkOutAt.getTime() + dto.hours * HOUR_MS);
+    const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
+    const reference = (dto.payment?.reference ?? '').trim() || null;
+
+    const result = await this.serializable(async (tx) => {
+      await lockRoomType(tx, rt.id);
+      const fresh = await tx.roomType.findUnique({ where: { id: rt.id } });
+      const intervals = await blockedIntervals(tx, rt.id, booking.checkOutAt, newBlockedUntil, booking.id);
+      if (peakConcurrent(intervals, booking.checkOutAt, newBlockedUntil) >= sellableRooms(fresh ?? rt)) {
+        throw new ConflictException(`No ${typeName} is free until ${istTimeLabel(newCheckOutAt)}, so this stay can’t be extended that long.`);
+      }
+      const res = await tx.booking.updateMany({
+        where: {
+          id: booking.id,
+          propertyId,
+          status: BookingStatus.checked_in,
+          checkOutAt: booking.checkOutAt, // nobody extended it in the meantime
+        },
+        data: {
+          checkOutAt: newCheckOutAt,
+          blockedUntil: newBlockedUntil,
+          durationHours: newHours,
+          fullDays: Math.floor(newHours / 24),
+          extraHours: newHours % 24,
+          bookingType: newHours >= 24 ? BookingType.fullday : BookingType.hourly,
+        },
+      });
+      if (res.count === 0) throw new ConflictException(REFRESH_MESSAGE);
+
+      const ext = await tx.bookingExtension.create({
+        data: {
+          bookingId: booking.id,
+          oldCheckOutAt: booking.checkOutAt,
+          newCheckOutAt,
+          hoursAdded: dto.hours,
+          amountPaise: q.amountPaise,
+          gstPaise: q.gstPaise,
+          platformFeePaise: q.commissionPaise,
+          actor: ExtensionActor.desk,
+          actorUserId: actor.id,
+          paymentRef: reference,
+          reason: 'Extended at the desk',
+        },
+      });
+
+      let deskPayment: DeskPayment | null = null;
+      if (q.totalPaise > 0 && dto.payment) {
+        deskPayment = await tx.deskPayment.create({
+          data: {
+            bookingId: booking.id,
+            propertyId,
+            extensionId: ext.id,
+            method: dto.payment.method,
+            amountPaise: q.totalPaise,
+            reference,
+            takenByUserId: actor.id,
+            takenByName: actor.name,
+          },
+        });
+        const legs = deskSaleLegs(q.amountPaise, q.gstPaise, q.commissionPaise, `Desk extension ${booking.bookingRef}`);
+        await this.ledger.post(
+          { txnRef: `DESKEXT-${booking.bookingRef}-${ext.id.slice(0, 8)}`, refType: 'booking', refId: booking.id, legs: toLedgerLegs(legs) },
+          tx,
+        );
+      }
+
+      const paid = q.totalPaise > 0 && dto.payment ? ` · ${inr(q.totalPaise)} paid (${methodLabel(dto.payment.method)})` : ' · no extra charge';
+      await this.repo.activity(
+        tx,
+        booking,
+        actor,
+        'extended',
+        `Extended by ${dto.hours} h to ${istTimeLabel(newCheckOutAt)}${paid}`,
+      );
+      const after = (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+      return { after, ext, deskPayment };
+    });
+    const updated = result.after;
+
+    if (updated.guestId) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_EXTENDED, {
+        bookingId: updated.id,
+        bookingRef: updated.bookingRef,
+        hotelId: updated.propertyId,
+        ownerId: updated.ownerId,
+        guestUserId: updated.guestId,
+        newCheckOutAt: newCheckOutAt.toISOString(),
+        extensionAmountPaise: q.totalPaise,
+      });
+    }
+    return { booking: this.repo.view(updated, typeName), extension: result.ext, deskPayment: result.deskPayment, quote: q };
+  }
+
+  /**
+   * Price an extension. "Already charged" = the booking's base plus earlier
+   * DESK extensions. Desk money never folds into booking.baseAmountPaise
+   * (payouts read that column and must exclude hotel-held money); app/guest
+   * extensions are expected to fold into baseAmountPaise, so they are not added
+   * again here. Desk extensions use the walk-in commission rate (money held by
+   * the hotel — see the final report's question).
+   */
+  private async priceExtension(booking: Booking, rt: RoomType, cfg: PricingConfig, hours: number) {
+    if (booking.status !== BookingStatus.checked_in) {
+      throw new ConflictException('Only in-house guests can be extended at the desk.');
+    }
+    if (!Number.isInteger(hours) || hours < 1) throw new BadRequestException('Add at least 1 hour.');
+    const maxHours = cfg.maxStayDays * 24;
+    if (booking.durationHours + hours > maxHours) {
+      throw new BadRequestException(
+        `Stays can be at most ${cfg.maxStayDays} days. This one can be extended by up to ${Math.max(0, maxHours - booking.durationHours)} h.`,
+      );
+    }
+    const desk = await this.prisma.bookingExtension.aggregate({
+      where: { bookingId: booking.id, actor: ExtensionActor.desk },
+      _sum: { amountPaise: true },
+    });
+    const alreadyCharged = booking.baseAmountPaise + (desk._sum.amountPaise ?? 0);
+    try {
+      return this.pricing.extensionWith(cfg, rt, booking.durationHours, hours, alreadyCharged, Number(booking.gstRatePct), { walkIn: true });
+    } catch (err) {
+      if (err instanceof PricingError) throw new BadRequestException(err.message);
+      throw err;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Walk-ins
+  // -------------------------------------------------------------------------
+
+  async createWalkIn(propertyId: string, dto: DeskWalkInDto, user: AuthUser) {
+    const actor = await this.repo.actor(user);
+    const property = await this.repo.propertyOrThrow(propertyId);
+    if (property.status !== PropertyStatus.approved || !property.isActive) {
+      throw new ConflictException('This property is not live yet, so walk-ins can’t be booked.');
+    }
+    // roomTypeId comes from the body: it is accepted only if it belongs to the route's property.
+    const rt = await this.repo.roomTypeOrThrow(propertyId, dto.roomTypeId);
+    const typeName = roomTypeName(rt.type);
+    const cfg = await this.pricing.getConfig();
+    const minHours = Math.max(cfg.minBookingHours, property.minBookingHours ?? DEFAULT_MIN_BOOKING_HOURS);
+    const maxHours = cfg.maxStayDays * 24;
+    const hoursErr = stayHoursError(dto.hours, minHours, maxHours);
+    if (hoursErr) throw new BadRequestException(hoursErr);
+
+    const guest = validateWalkInGuest(dto);
+    if ('error' in guest) throw new BadRequestException(guest.error);
+
+    let quote: Quote;
+    try {
+      quote = this.pricing.quoteWith(cfg, rt, dto.hours, { walkIn: true });
+    } catch (err) {
+      if (err instanceof PricingError) throw new BadRequestException(err.message);
+      throw err;
+    }
+
+    const now = floorToMinute(new Date());
+    const checkOutAt = new Date(now.getTime() + dto.hours * HOUR_MS);
+    const blockedUntil = new Date(checkOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
+    const misuse = await this.findRecentAppBookings(propertyId, guest.value.guestPhone, now);
+    const bookingRef = await this.bookingsRepo.generateBookingRef();
+    const { method, reference } = guest.value;
+
+    const created = await this.serializable(async (tx) => {
+      await lockRoomType(tx, rt.id);
+      await this.repo.lockRoomNumbers(tx, propertyId);
+      const fresh = (await tx.roomType.findUnique({ where: { id: rt.id } })) ?? rt;
+      const sellable = sellableRooms(fresh);
+      if (sellable <= 0) throw new ConflictException(`${typeName} is not on sale right now.`);
+
+      const room = trimRoomNumber(dto.roomNumber);
+      const roomTakenBy = room ? await this.repo.roomTakenBy(tx, propertyId, room) : null;
+      const v = validateGuestDetails(dto, {
+        requireGuestId: property.requireGuestId,
+        maxGuests: fresh.maxOccupancy && fresh.maxOccupancy > 0 ? fresh.maxOccupancy : DEFAULT_WALK_IN_MAX_GUESTS,
+        roomTakenBy,
+      });
+      if ('error' in v) throw v.conflict ? new ConflictException(v.error) : new BadRequestException(v.error);
+      const d = v.value;
+
+      const intervals = await blockedIntervals(tx, rt.id, now, blockedUntil);
+      if (peakConcurrent(intervals, now, blockedUntil) >= sellable) {
+        throw new ConflictException(`No ${typeName} is free for the next ${stayLabel(dto.hours)}. Pick a shorter stay or another room type.`);
+      }
+
+      const flagNotes = misuse.length
+        ? `Same phone booked this property in the app in the last 24 h (${misuse.join(', ')}).`
+        : null;
+      const booking = await tx.booking.create({
+        data: {
+          bookingRef,
+          propertyId,
+          roomTypeId: rt.id,
+          ownerId: property.ownerId,
+          guestId: null,
+          source: BookingSource.walk_in,
+          createdByUserId: actor.id,
+          bookingType: dto.hours >= 24 ? BookingType.fullday : BookingType.hourly,
+          checkInAt: now,
+          checkOutAt,
+          blockedUntil,
+          durationHours: dto.hours,
+          fullDays: quote.fullDays,
+          extraHours: quote.extraHours,
+          gstRatePct: quote.gstRatePct,
+          pricingSnapshot: quote.snapshot as unknown as Prisma.InputJsonValue,
+          guestCount: d.guestCount,
+          roomNumber: d.roomNumber,
+          guestIdType: d.guestIdType,
+          guestIdLast4Encrypted: this.repo.encryptLast4(d.guestIdLast4),
+          nationality: d.nationality,
+          formCStatus: d.formCStatus as FormCStatus,
+          checkedInByUserId: actor.id,
+          checkedInAt: now,
+          guestName: guest.value.guestName,
+          guestPhone: guest.value.guestPhone,
+          baseAmountPaise: quote.basePaise,
+          gstAmountPaise: quote.gstPaise,
+          platformFeePaise: quote.commissionPaise,
+          totalAmountPaise: quote.totalPaise,
+          status: BookingStatus.checked_in,
+          paymentStatus: PaymentStatus.success,
+          paymentRef: `desk:${method}`,
+          isFlagged: misuse.length > 0,
+          flagType: misuse.length ? MISUSE_FLAG : null,
+          flagNotes,
+        },
+      });
+
+      if (quote.totalPaise > 0) {
+        await tx.deskPayment.create({
+          data: {
+            bookingId: booking.id,
+            propertyId,
+            method: method as DeskPaymentMethod,
+            amountPaise: quote.totalPaise,
+            reference,
+            takenByUserId: actor.id,
+            takenByName: actor.name,
+          },
+        });
+        const legs = deskSaleLegs(quote.basePaise, quote.gstPaise, quote.commissionPaise, `Walk-in ${bookingRef}`);
+        await this.ledger.post(
+          { txnRef: `WALKIN-${bookingRef}`, refType: 'booking', refId: booking.id, legs: toLedgerLegs(legs) },
+          tx,
+        );
+      }
+
+      const idPart = d.guestIdLast4 ? ` · ${idLabel(d.guestIdType)} ••${d.guestIdLast4}` : '';
+      await this.repo.activity(
+        tx,
+        booking,
+        actor,
+        'walk_in_created',
+        `Walk-in · room ${d.roomNumber} · ${stayLabel(dto.hours)}${idPart} · ${inr(quote.totalPaise)} paid (${methodLabel(method as DeskPaymentMethod)})`,
+      );
+
+      if (misuse.length) {
+        await tx.anomaly.create({
+          data: {
+            ruleId: MISUSE_FLAG,
+            severity: AnomalySeverity.medium,
+            entityType: AnomalyEntityType.booking,
+            entityId: booking.id,
+            description: `Walk-in ${bookingRef} uses a phone that booked this property in the app in the last 24 hours. The guest may have been moved to cash to skip commission.`,
+            evidence: { walkInRef: bookingRef, appBookingRefs: misuse, phoneLast4: guest.value.guestPhone.slice(-4), propertyId },
+          },
+        });
+      }
+      return { booking, last4: d.guestIdLast4 };
+    });
+
+    if (created.booking.isFlagged) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_FLAGGED, {
+        bookingId: created.booking.id,
+        bookingRef: created.booking.bookingRef,
+        hotelId: created.booking.propertyId,
+        flagType: MISUSE_FLAG,
+        flagNotes: created.booking.flagNotes,
+      });
+    }
+    const view = this.repo.view(created.booking, typeName);
+    return { ...view, guestIdMasked: maskGuestId(created.last4), quote };
+  }
+
+  /**
+   * App bookings at this property in the 24 h before `now` from the same phone
+   * (last 10 digits), matched on the booking's contact phone or the guest's
+   * account phone. Returns their booking refs.
+   */
+  private async findRecentAppBookings(propertyId: string, phone10: string, now: Date): Promise<string[]> {
+    const since = new Date(now.getTime() - 24 * HOUR_MS);
+    const account = await this.prisma.user.findUnique({ where: { phone: phone10 }, select: { id: true } });
+    const accountId = account?.id ?? null;
+    const rows = await this.prisma.$queryRaw<Array<{ booking_ref: string }>>`
+      SELECT b.booking_ref
+      FROM bookings.bookings b
+      WHERE b.property_id = ${propertyId}::uuid
+        AND b.source = 'app'
+        AND b.created_at >= ${since}
+        AND (
+          right(regexp_replace(coalesce(b.guest_phone, ''), '\\D', '', 'g'), 10) = ${phone10}
+          OR (${accountId}::uuid IS NOT NULL AND b.guest_id = ${accountId}::uuid)
+        )
+      ORDER BY b.created_at DESC
+      LIMIT 5
+    `;
+    return rows.map((r) => r.booking_ref);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rooms: out of order and pause
+  // -------------------------------------------------------------------------
+
+  async setOutOfOrder(propertyId: string, roomId: string, dto: OutOfOrderDto, user: AuthUser) {
+    const actor = await this.repo.actor(user);
+    const rt = await this.repo.roomTypeOrThrow(propertyId, roomId);
+    const now = new Date();
+    const until = new Date(now.getTime() + OUT_OF_ORDER_LOOKAHEAD_HOURS * HOUR_MS);
+    const updated = await this.serializable(async (tx) => {
+      await lockRoomType(tx, rt.id);
+      const fresh = (await tx.roomType.findUnique({ where: { id: rt.id } })) ?? rt;
+      const intervals = await blockedIntervals(tx, rt.id, now, until);
+      const err = outOfOrderError(dto.count, dto.reason, fresh.count, peakConcurrent(intervals, now, until));
+      if (err) throw err.conflict ? new ConflictException(err.error) : new BadRequestException(err.error);
+      return tx.roomType.update({
+        where: { id: rt.id },
+        data: { outOfOrderCount: dto.count, outOfOrderReason: dto.count > 0 ? (dto.reason ?? '').trim() : null },
+      });
+    });
+    this.logger.log({ event: 'desk.room_out_of_order', propertyId, roomTypeId: rt.id, count: dto.count, by: actor.id });
+    return { ...updated, name: roomTypeName(updated.type), sellable: sellableRooms(updated) };
+  }
+
+  async setPaused(propertyId: string, roomId: string, paused: boolean, user: AuthUser) {
+    const actor = await this.repo.actor(user);
+    const rt = await this.repo.roomTypeOrThrow(propertyId, roomId);
+    if (paused && !rt.isPaused) {
+      const active = await this.prisma.booking.count({
+        where: { roomTypeId: rt.id, status: { in: ACTIVE_STATUSES }, blockedUntil: { gt: new Date() } },
+      });
+      const msg = pauseBlockedMessage(roomTypeName(rt.type), active);
+      if (msg) throw new ConflictException(msg);
+    }
+    const updated = await this.prisma.roomType.update({ where: { id: rt.id }, data: { isPaused: paused } });
+    this.logger.log({ event: 'desk.room_paused', propertyId, roomTypeId: rt.id, paused, by: actor.id });
+    return { ...updated, name: roomTypeName(updated.type), sellable: sellableRooms(updated) };
+  }
+
+  // -------------------------------------------------------------------------
+
+  private async typeName(propertyId: string, roomTypeId: string): Promise<string> {
+    const rt = await this.prisma.roomType.findFirst({ where: { id: roomTypeId, propertyId }, select: { type: true } });
+    return rt ? roomTypeName(rt.type) : '';
+  }
+
+  /** SERIALIZABLE transaction with retries; repeated conflicts become a clean 409. */
+  private async serializable<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    try {
+      return await withSerializableRetry(this.prisma, fn);
+    } catch (err) {
+      if (err instanceof BookingConflictError) throw new ConflictException(BUSY_MESSAGE);
+      throw err;
+    }
+  }
+}
