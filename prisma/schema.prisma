@@ -638,6 +638,7 @@ model Booking {
   @@index([roomTypeId, status, checkInAt, blockedUntil]) // M11 capacity sweep
   @@index([propertyId, guestPhone])
   @@index([propertyId, source])
+  @@index([qrCode])
   @@index([guestId])
   @@index([ownerId])
   @@index([status])

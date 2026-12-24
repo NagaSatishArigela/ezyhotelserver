@@ -217,7 +217,13 @@ export class DeskActionsService {
     const updated = await this.prisma.$transaction(async (tx) => {
       const res = await tx.booking.updateMany({
         where: { id: booking.id, propertyId, status: BookingStatus.checked_in },
-        data: { status: BookingStatus.completed, checkedOutAt: now, checkedOutByUserId: actor.id },
+        data: {
+          status: BookingStatus.completed,
+          checkedOutAt: now,
+          checkedOutByUserId: actor.id,
+          // Keep the cleaning buffer from the actual check-out time.
+          blockedUntil: new Date(now.getTime() + Math.max(0, booking.blockedUntil.getTime() - booking.checkOutAt.getTime())),
+        },
       });
       if (res.count === 0) throw new ConflictException(REFRESH_MESSAGE);
       await this.repo.activity(tx, booking, actor, 'checked_out', checkoutHistory(booking.checkOutAt, now));

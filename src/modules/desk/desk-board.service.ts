@@ -17,7 +17,7 @@ import {
 } from '@prisma/client';
 import { istDateString, istDayBounds } from '../../common/time/ist';
 import { PrismaService } from '../database/prisma.service';
-import { ACTIVE_STATUSES, blockedIntervals } from '../bookings/bookings.repository';
+import { ACTIVE_STATUSES, CAPACITY_STATUSES, blockedIntervals } from '../bookings/bookings.repository';
 import { Interval, peakConcurrent, sellableRooms } from '../bookings/capacity';
 import { PricingError, Quote } from '../bookings/pricing/pricing';
 import { PricingService } from '../bookings/pricing/pricing.service';
@@ -145,7 +145,7 @@ export class DeskBoardService {
       }),
       this.prisma.shiftHandover.findFirst({ where: { propertyId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.booking.findMany({
-        where: { propertyId, status: { in: ACTIVE_STATUSES }, checkInAt: { lte: now }, blockedUntil: { gt: now } },
+        where: { propertyId, status: { in: CAPACITY_STATUSES }, checkInAt: { lte: now }, blockedUntil: { gt: now } },
         select: { roomTypeId: true, checkInAt: true, blockedUntil: true },
       }),
     ]);

@@ -87,7 +87,7 @@ export async function blockedIntervals(
   const rows = await tx.booking.findMany({
     where: {
       roomTypeId,
-      status: { in: ACTIVE_STATUSES },
+      status: { in: CAPACITY_STATUSES },
       checkInAt: { lt: winEnd },
       blockedUntil: { gt: winStart },
       ...(excludeBookingId ? { id: { not: excludeBookingId } } : {}),
@@ -97,7 +97,14 @@ export async function blockedIntervals(
   return rows.map((r) => ({ start: r.checkInAt, end: r.blockedUntil }));
 }
 
-export { ACTIVE_STATUSES };
+/**
+ * Statuses that still occupy a room for capacity purposes. A completed stay
+ * keeps the room blocked until its blockedUntil (check-out + cleaning buffer),
+ * so the cleaning time isn't lost when the guest checks out.
+ */
+const CAPACITY_STATUSES: BookingStatus[] = [...ACTIVE_STATUSES, BookingStatus.completed];
+
+export { ACTIVE_STATUSES, CAPACITY_STATUSES };
 
 @Injectable()
 export class BookingsRepository {

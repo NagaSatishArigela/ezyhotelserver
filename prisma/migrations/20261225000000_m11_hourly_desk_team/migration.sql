@@ -191,3 +191,6 @@ ALTER TABLE "platform"."platform_settings"
   ADD COLUMN "walk_in_commission_pct" DECIMAL(5,2) NOT NULL DEFAULT 0.00;
 -- The platform floor for the minimum stay is 1 hour (each hotel picks 1, 2 or 3).
 UPDATE "platform"."platform_settings" SET "min_booking_hours" = 1;
+
+-- Desk QR scan looks bookings up by their QR token.
+CREATE INDEX "bookings_qr_code_idx" ON "bookings"."bookings"("qr_code");

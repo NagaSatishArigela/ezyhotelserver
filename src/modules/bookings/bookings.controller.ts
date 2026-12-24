@@ -101,6 +101,7 @@ export class BookingsController {
   }
 
   @ApiOperation({ summary: 'Sandbox only: simulate the checkout widget signing an extension payment' })
+  @UseGuards(NonProductionGuard) // 404 in production
   @Post(':id/extend/simulate')
   simulateExtension(
     @Param('id', ParseUUIDPipe) id: string,
