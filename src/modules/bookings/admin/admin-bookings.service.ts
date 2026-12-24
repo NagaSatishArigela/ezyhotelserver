@@ -3,14 +3,25 @@ import {
   Booking,
   BookingAdminAction,
   BookingAdminActionType,
+  BookingPolicy,
+  BookingSource,
   BookingStatus,
   BookingType,
+  ExtensionActor,
   PaymentStatus,
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../../common/events/domain-events';
 import { TypedEventEmitter } from '../../../common/events/typed-event-emitter.service';
-import { BookingsRepository } from '../bookings.repository';
+import {
+  BookingConflictError,
+  BookingsRepository,
+  SlotUnavailableError,
+  StaleBookingError,
+} from '../bookings.repository';
 import { calculateBookingRefund } from '../bookings.service';
+import { sellableRooms } from '../capacity';
+import { ExtensionQuote, HOURS_PER_DAY, PricingError } from '../pricing/pricing';
+import { PricingService } from '../pricing/pricing.service';
 import {
   AdminCancelBookingDto,
   ExtendBookingDto,
@@ -26,6 +37,8 @@ import {
 import { AdminBookingFilters, AdminBookingRow, AdminBookingsRepository } from './admin-bookings.repository';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
 const REFUNDABLE_STATUSES: BookingStatus[] = [
   BookingStatus.confirmed,
   BookingStatus.checked_in,
@@ -40,7 +53,7 @@ export interface AdminBookingListItem {
   city: string | null;
   roomTypeId: string;
   ownerId: string;
-  guestId: string;
+  guestId: string | null;
   guestPhone: string | null;
   bookingType: BookingType;
   checkInAt: Date;
@@ -84,7 +97,7 @@ export interface TimelineEntry {
 export interface AdminBookingDetail {
   booking: Booking;
   property: { id: string; name: string; city: string; area: string | null };
-  guest: { id: string; phone: string; email: string };
+  guest: { id: string | null; phone: string; email: string };
   timeline: TimelineEntry[];
   adminActions: BookingAdminAction[];
 }
@@ -124,6 +137,7 @@ export class AdminBookingsService {
     private readonly bookingsRepo: BookingsRepository,
     private readonly repo: AdminBookingsRepository,
     private readonly events: TypedEventEmitter,
+    private readonly pricing: PricingService,
   ) {}
 
   /** GET /admin/bookings (M5 spec §3.1). */
@@ -175,7 +189,8 @@ export class AdminBookingsService {
 
     const [property, guest, adminActions] = await Promise.all([
       this.repo.findPropertyArea(booking.propertyId),
-      this.repo.findGuestContact(booking.guestId),
+      // Walk-in guests have no account: fall back to the contact on the booking.
+      booking.guestId ? this.repo.findGuestContact(booking.guestId) : Promise.resolve(null),
       this.repo.findAdminActions(id),
     ]);
 
@@ -184,7 +199,7 @@ export class AdminBookingsService {
       property: property ?? { id: booking.propertyId, name: '', city: '', area: null },
       guest: guest
         ? { id: booking.guestId, phone: guest.phone, email: guest.email }
-        : { id: booking.guestId, phone: '', email: '' },
+        : { id: booking.guestId, phone: booking.guestPhone ?? '', email: booking.guestEmail ?? '' },
       timeline: this.buildTimeline(booking, adminActions),
       adminActions,
     };
@@ -360,52 +375,122 @@ export class AdminBookingsService {
     return updated;
   }
 
-  /** POST /admin/bookings/:id/extend (M5 spec §3.5). */
+  /**
+   * POST /admin/bookings/:id/extend (M5 spec §3.5, M11). Priced by
+   * PricingService (per-hour with the full-day cap, the booking's GST rate),
+   * capacity re-checked for the added hours under the room-type lock, recorded
+   * as a BookingExtension (actor admin) with the mandatory reason.
+   *
+   * No money is collected here, so nothing is posted to the ledger and the
+   * booking's money columns (base / GST / fee / total — what payouts and
+   * refunds read) are left as collected. The priced amount is recorded as DUE:
+   * on the extension row, on `extensionAmountPaise` and in the admin action.
+   */
   async extend(id: string, adminId: string, dto: ExtendBookingDto): Promise<Booking> {
     const booking = await this.findOrThrow(id);
     if (booking.status !== BookingStatus.checked_in) {
       throw new ConflictException('This booking is not currently checked in.');
     }
 
-    const newCheckOutAt = new Date(dto.newCheckOutAt);
-    if (Number.isNaN(newCheckOutAt.getTime()) || newCheckOutAt <= booking.checkOutAt) {
-      throw new BadRequestException(
-        'newCheckOutAt must be a valid timestamp after the current check-out time.',
-      );
+    const hours = this.extensionHours(booking, dto);
+
+    const [property, roomType, cfg] = await Promise.all([
+      this.bookingsRepo.findProperty(booking.propertyId),
+      this.bookingsRepo.findRoomType(booking.roomTypeId),
+      this.pricing.getConfig(),
+    ]);
+    if (!property || !roomType) throw new NotFoundException('Booking not found');
+
+    const newTotal = booking.durationHours + hours;
+    const maxHours = cfg.maxStayDays * HOURS_PER_DAY;
+    if (newTotal > maxHours) {
+      throw new BadRequestException(`The longest stay is ${cfg.maxStayDays} days (${maxHours} hours).`);
+    }
+    if (property.bookingPolicy === BookingPolicy.hourly && newTotal >= HOURS_PER_DAY) {
+      throw new BadRequestException('This property only accepts stays shorter than 24 hours.');
+    }
+    if (property.bookingPolicy === BookingPolicy.fullday && newTotal % HOURS_PER_DAY !== 0) {
+      throw new BadRequestException('This property only accepts whole days (24, 48, 72… hours).');
     }
 
-    const overlaps = await this.bookingsRepo.hasOverlap(
-      booking.roomTypeId,
-      booking.checkOutAt,
-      newCheckOutAt,
-      booking.id,
-    );
-    if (overlaps) {
-      throw new ConflictException('This extension is not available — the room is booked for that time.');
+    let quote: ExtensionQuote;
+    try {
+      quote = this.pricing.extensionWith(
+        cfg,
+        roomType,
+        booking.durationHours,
+        hours,
+        booking.baseAmountPaise,
+        Number(booking.gstRatePct),
+        { walkIn: booking.source === BookingSource.walk_in },
+      );
+    } catch (err) {
+      if (err instanceof PricingError) throw new BadRequestException(err.message);
+      throw err;
     }
 
-    const durationHours = Math.round((newCheckOutAt.getTime() - booking.checkInAt.getTime()) / (60 * 60 * 1000));
+    const newCheckOutAt = new Date(booking.checkOutAt.getTime() + hours * HOUR_MS);
+    const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
+    const amountDuePaise = quote.totalPaise;
+    const reasonText = dto.reasonText.trim();
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [BookingStatus.checked_in], {
-      checkOutAt: newCheckOutAt,
-      durationHours,
-      extensionAmountPaise: dto.extensionAmountPaise,
-      totalAmountPaise: booking.totalAmountPaise + dto.extensionAmountPaise,
-    });
-    if (!updated) {
-      throw new ConflictException(
-        'This booking was just updated by another request. Please refresh and try again.',
-      );
+    let updated: Booking;
+    try {
+      ({ booking: updated } = await this.bookingsRepo.extendWithCapacityCheck({
+        bookingId: booking.id,
+        roomTypeId: booking.roomTypeId,
+        sellable: sellableRooms(roomType),
+        expectedCheckOutAt: booking.checkOutAt,
+        fromStatuses: [BookingStatus.checked_in],
+        windowStart: booking.checkOutAt,
+        newBlockedUntil,
+        bookingUpdate: {
+          checkOutAt: newCheckOutAt,
+          blockedUntil: newBlockedUntil,
+          durationHours: newTotal,
+          fullDays: Math.floor(newTotal / HOURS_PER_DAY),
+          extraHours: newTotal % HOURS_PER_DAY,
+          extensionAmountPaise: (booking.extensionAmountPaise ?? 0) + amountDuePaise,
+        },
+        extension: {
+          oldCheckOutAt: booking.checkOutAt,
+          newCheckOutAt,
+          hoursAdded: hours,
+          amountPaise: quote.amountPaise,
+          gstPaise: quote.gstPaise,
+          platformFeePaise: quote.commissionPaise,
+          actor: ExtensionActor.admin,
+          actorUserId: adminId,
+          paymentRef: null,
+          reason: `${reasonText} [amount due ₹${(amountDuePaise / 100).toFixed(2)}, not collected]`,
+        },
+      }));
+    } catch (err) {
+      if (err instanceof SlotUnavailableError) {
+        throw new ConflictException('This extension is not available — the room is booked for that time.');
+      }
+      if (err instanceof StaleBookingError || err instanceof BookingConflictError) {
+        throw new ConflictException(
+          'This booking was just updated by another request. Please refresh and try again.',
+        );
+      }
+      throw err;
     }
 
     await this.repo.createAdminAction({
       bookingId: id,
       adminId,
       action: BookingAdminActionType.extend,
+      reasonText,
       metadata: {
         previousCheckOutAt: booking.checkOutAt.toISOString(),
         newCheckOutAt: newCheckOutAt.toISOString(),
-        extensionAmountPaise: dto.extensionAmountPaise,
+        hoursAdded: hours,
+        amountPaise: quote.amountPaise,
+        gstPaise: quote.gstPaise,
+        amountDuePaise,
+        collected: false,
+        capApplied: quote.capApplied,
       },
     });
 
@@ -416,10 +501,29 @@ export class AdminBookingsService {
       ownerId: updated.ownerId,
       guestUserId: updated.guestId,
       newCheckOutAt: newCheckOutAt.toISOString(),
-      extensionAmountPaise: dto.extensionAmountPaise,
+      extensionAmountPaise: amountDuePaise,
     });
 
     return updated;
+  }
+
+  /** Whole extra hours from `hours` or `newCheckOutAt`. */
+  private extensionHours(booking: Booking, dto: ExtendBookingDto): number {
+    if (dto.hours != null) return dto.hours;
+    if (!dto.newCheckOutAt) {
+      throw new BadRequestException('Give the extra hours or a new check-out time.');
+    }
+    const newCheckOutAt = new Date(dto.newCheckOutAt);
+    if (Number.isNaN(newCheckOutAt.getTime()) || newCheckOutAt <= booking.checkOutAt) {
+      throw new BadRequestException(
+        'newCheckOutAt must be a valid timestamp after the current check-out time.',
+      );
+    }
+    const diffMs = newCheckOutAt.getTime() - booking.checkOutAt.getTime();
+    if (diffMs % HOUR_MS !== 0) {
+      throw new BadRequestException('Extensions are sold in whole hours: newCheckOutAt must be whole hours later.');
+    }
+    return diffMs / HOUR_MS;
   }
 
   /** POST /admin/bookings/:id/flag (M5 spec §3.5). */

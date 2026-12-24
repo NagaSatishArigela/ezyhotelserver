@@ -55,6 +55,8 @@ export class BookingStatusListener implements OnModuleInit {
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_confirmed',
@@ -73,6 +75,8 @@ export class BookingStatusListener implements OnModuleInit {
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_cancelled',
@@ -113,6 +117,8 @@ export class BookingStatusListener implements OnModuleInit {
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_voided',
@@ -131,6 +137,8 @@ export class BookingStatusListener implements OnModuleInit {
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_refunded',
@@ -149,6 +157,8 @@ export class BookingStatusListener implements OnModuleInit {
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_extended',

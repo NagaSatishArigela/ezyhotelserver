@@ -16,9 +16,13 @@ import {
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
+import { isValidHhMm, parseHhMm } from '../../common/time/ist';
+// Pure rate rules shared with the bookings module (no Nest/Prisma inside).
+import { validateRates } from '../bookings/pricing/pricing';
 import { ComplianceService, ComplianceSummary } from './compliance/compliance.service';
 import { REQUIRES_FSSAI } from './constants/amenities';
-import { PropertiesRepository } from './properties.repository';
+import { PropertiesRepository, RoomRateRules } from './properties.repository';
+import { roomCountClashes } from './utils/room-count-guard';
 import {
   MAX_STEP,
   MIN_STEP,
@@ -127,6 +131,24 @@ export interface OwnerSettingsView {
   minBookingHours: number | null;
   isActive: boolean;
   houseRules: unknown;
+  // M11 desk and house settings
+  cleaningBufferMinutes: number;
+  checkinFrom: string;
+  checkinTo: string;
+  nightDesk: boolean;
+  requireGuestId: boolean;
+  managersSeeRevenue: boolean;
+  couplesWelcome: boolean;
+  localIdAccepted: boolean;
+  minGuestAge: number;
+  dailyReportEmail: boolean;
+  whatsappAlerts: boolean;
+}
+
+export interface RoomCountClash {
+  bookingRef: string;
+  checkInAt: Date;
+  checkOutAt: Date;
 }
 
 interface MaterializedSubmission {
@@ -200,6 +222,7 @@ export class PropertiesService {
 
     if (stepNum === 3) {
       this.assertAtLeastOneRoomCounted(stepNum, validated);
+      await this.assertRoomRates(validated as unknown as Step3RoomsPoliciesDto);
     }
     if (stepNum === 4) {
       this.assertPhotoCategoryLimits(stepNum, validated as unknown as Step4PhotosDto);
@@ -346,25 +369,42 @@ export class PropertiesService {
   /** GET /owner/.../settings — owner-editable operational settings. */
   async getSettings(propertyId: string): Promise<OwnerSettingsView> {
     const p = await this.findPropertyOrThrow(propertyId);
-    return {
-      defaultCheckinTime: p.defaultCheckinTime,
-      defaultCheckoutTime: p.defaultCheckoutTime,
-      minBookingHours: p.minBookingHours,
-      isActive: p.isActive,
-      houseRules: p.houseRules,
-    };
+    return this.toSettingsView(p);
   }
 
   /** PATCH /owner/.../settings — narrow, safe operational edits on a live property. */
   async updateSettings(propertyId: string, dto: UpdateOwnerSettingsDto): Promise<OwnerSettingsView> {
-    await this.findPropertyOrThrow(propertyId);
+    const current = await this.findPropertyOrThrow(propertyId);
+
+    const checkinFrom = dto.checkinFrom ?? current.checkinFrom;
+    const checkinTo = dto.checkinTo ?? current.checkinTo;
+    if (dto.checkinFrom !== undefined || dto.checkinTo !== undefined) {
+      if (!isValidHhMm(checkinFrom) || !isValidHhMm(checkinTo)) {
+        throw new BadRequestException('Check-in hours must be HH:MM (24-hour).');
+      }
+      if (parseHhMm(checkinFrom) === parseHhMm(checkinTo)) {
+        throw new BadRequestException('Check-in "from" and "to" must be different times.');
+      }
+    }
+
     const data: Prisma.PropertyUpdateInput = {};
     if (dto.defaultCheckinTime !== undefined) data.defaultCheckinTime = dto.defaultCheckinTime;
     if (dto.defaultCheckoutTime !== undefined) data.defaultCheckoutTime = dto.defaultCheckoutTime;
     if (dto.minBookingHours !== undefined) data.minBookingHours = dto.minBookingHours;
     if (dto.isActive !== undefined) data.isActive = dto.isActive;
+    if (dto.cleaningBufferMinutes !== undefined) data.cleaningBufferMinutes = dto.cleaningBufferMinutes;
+    if (dto.checkinFrom !== undefined) data.checkinFrom = dto.checkinFrom;
+    if (dto.checkinTo !== undefined) data.checkinTo = dto.checkinTo;
+    if (dto.nightDesk !== undefined) data.nightDesk = dto.nightDesk;
+    if (dto.requireGuestId !== undefined) data.requireGuestId = dto.requireGuestId;
+    if (dto.managersSeeRevenue !== undefined) data.managersSeeRevenue = dto.managersSeeRevenue;
+    if (dto.couplesWelcome !== undefined) data.couplesWelcome = dto.couplesWelcome;
+    if (dto.localIdAccepted !== undefined) data.localIdAccepted = dto.localIdAccepted;
+    if (dto.minGuestAge !== undefined) data.minGuestAge = dto.minGuestAge;
+    if (dto.dailyReportEmail !== undefined) data.dailyReportEmail = dto.dailyReportEmail;
+    if (dto.whatsappAlerts !== undefined) data.whatsappAlerts = dto.whatsappAlerts;
     const updated = await this.repo.update(propertyId, data);
-    return this.getSettings(updated.id);
+    return this.toSettingsView(updated);
   }
 
   /** GET /owner/.../rooms — the property's room types. */
@@ -373,7 +413,13 @@ export class PropertiesService {
     return this.repo.findRoomTypes(propertyId);
   }
 
-  /** PATCH /owner/.../rooms/:roomId — edit count/rates/occupancy (rupees → paise). */
+  /**
+   * PATCH /owner/.../rooms/:roomId — edit count/rates/occupancy (rupees → paise).
+   * Rates follow the platform rules (hourly ₹100–₹5,000, full day ≥ 4× hourly,
+   * from PlatformSettings); they are checked whenever a rate changes, against
+   * the pair that will be saved. Lowering the count below the peak of future
+   * active stays is refused with 409 and the clashing bookings.
+   */
   async updateRoom(propertyId: string, roomId: string, dto: UpdateRoomDto): Promise<RoomType> {
     await this.findPropertyOrThrow(propertyId);
     const data: Prisma.RoomTypeUpdateInput = {};
@@ -381,9 +427,90 @@ export class PropertiesService {
     if (dto.maxOccupancy !== undefined) data.maxOccupancy = dto.maxOccupancy;
     if (dto.hourlyRate !== undefined) data.hourlyRatePaise = dto.hourlyRate * 100;
     if (dto.fulldayRate !== undefined) data.fulldayRatePaise = dto.fulldayRate * 100;
-    const updated = await this.repo.updateRoomType(roomId, propertyId, data);
-    if (!updated) throw new NotFoundException('Room not found for this property');
-    return updated;
+
+    if (dto.hourlyRate !== undefined || dto.fulldayRate !== undefined) {
+      const current = await this.repo.findRoomType(roomId, propertyId);
+      if (!current) throw new NotFoundException('Room not found for this property');
+      const hourly = dto.hourlyRate !== undefined ? dto.hourlyRate * 100 : current.hourlyRatePaise;
+      const day = dto.fulldayRate !== undefined ? dto.fulldayRate * 100 : current.fulldayRatePaise;
+      const errors = validateRates(hourly, day, await this.repo.getRoomRateRules());
+      if (errors.length > 0) {
+        throw new BadRequestException({ message: errors.join(' '), errors });
+      }
+    }
+
+    const now = new Date();
+    const outcome = await this.repo.updateRoomTypeGuarded(roomId, propertyId, data, dto.count, now, (rows, newCount) =>
+      roomCountClashes(rows, newCount, now),
+    );
+    switch (outcome.kind) {
+      case 'not_found':
+        throw new NotFoundException('Room not found for this property');
+      case 'below_out_of_order':
+        throw new ConflictException(
+          `${outcome.outOfOrderCount} room(s) of this type are marked out of order. Put them back in service before lowering the count below that.`,
+        );
+      case 'clash': {
+        const clashes: RoomCountClash[] = outcome.rows.map((r) => ({
+          bookingRef: r.bookingRef,
+          checkInAt: r.checkInAt,
+          checkOutAt: r.checkOutAt,
+        }));
+        throw new ConflictException({
+          message: `Up to ${outcome.peak} rooms of this type are booked at the same time. Move or cancel these bookings before lowering the count.`,
+          peak: outcome.peak,
+          clashes,
+        });
+      }
+      case 'updated':
+        return outcome.room;
+    }
+  }
+
+  private toSettingsView(p: Property): OwnerSettingsView {
+    return {
+      defaultCheckinTime: p.defaultCheckinTime,
+      defaultCheckoutTime: p.defaultCheckoutTime,
+      minBookingHours: p.minBookingHours,
+      isActive: p.isActive,
+      houseRules: p.houseRules,
+      cleaningBufferMinutes: p.cleaningBufferMinutes,
+      checkinFrom: p.checkinFrom,
+      checkinTo: p.checkinTo,
+      nightDesk: p.nightDesk,
+      requireGuestId: p.requireGuestId,
+      managersSeeRevenue: p.managersSeeRevenue,
+      couplesWelcome: p.couplesWelcome,
+      localIdAccepted: p.localIdAccepted,
+      minGuestAge: p.minGuestAge,
+      dailyReportEmail: p.dailyReportEmail,
+      whatsappAlerts: p.whatsappAlerts,
+    };
+  }
+
+  /**
+   * Onboarding rate rules (step 3 save and submit): every counted room type
+   * with a rate must pass validateRates against PlatformSettings.
+   */
+  private async assertRoomRates(step3: Step3RoomsPoliciesDto): Promise<void> {
+    const counted = (step3.rooms ?? []).filter(
+      (room) => room.count > 0 && (room.hourlyRate != null || room.fulldayRate != null),
+    );
+    if (counted.length === 0) return;
+    const rules: RoomRateRules = await this.repo.getRoomRateRules();
+    const errors: Array<{ field: string; constraints: string[] }> = [];
+    (step3.rooms ?? []).forEach((room, index) => {
+      if (room.count <= 0 || (room.hourlyRate == null && room.fulldayRate == null)) return;
+      const problems = validateRates(
+        room.hourlyRate != null ? Math.round(room.hourlyRate * 100) : null,
+        room.fulldayRate != null ? Math.round(room.fulldayRate * 100) : null,
+        rules,
+      );
+      if (problems.length > 0) errors.push({ field: `rooms[${index}]`, constraints: problems });
+    });
+    if (errors.length > 0) {
+      throw new BadRequestException({ step: 3, errors });
+    }
   }
 
   private emitSubmitted(property: Property, submissionRef: string): void {
@@ -436,6 +563,7 @@ export class PropertiesService {
     }
 
     this.assertConditionalFields(step1, step3, compliance);
+    await this.assertRoomRates(step3);
 
     const roomTypes = step3.rooms
       .filter((room) => room.count > 0)
@@ -475,7 +603,7 @@ export class PropertiesService {
       specialNote: step2.specialNote ?? null,
       amenities: step3.amenities,
       houseRules: step3.houseRules as unknown as Prisma.InputJsonValue,
-      minBookingHours: step3.minBookingHours ? Number(step3.minBookingHours) : null,
+      minBookingHours: step3.minBookingHours ? Number(step3.minBookingHours) : null, // 1, 2 or 3
       defaultCheckinTime: step3.defaultCheckinTime ?? '12:00',
       defaultCheckoutTime: step3.defaultCheckoutTime ?? '11:00',
       seatingCapacity: step3.seatingCapacity ?? null,

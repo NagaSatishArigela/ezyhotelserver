@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Booking, BookingStatus, Prisma, Property, RoomType } from '@prisma/client';
+import { Booking, BookingExtension, BookingStatus, Prisma, Property, RoomType } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
 import { Interval, peakConcurrent } from './capacity';
@@ -11,6 +11,31 @@ const ACTIVE_STATUSES: BookingStatus[] = [
 ];
 
 export class SlotUnavailableError extends Error {}
+
+/** The booking changed (status or check-out) between read and write; caller maps to 409. */
+export class StaleBookingError extends Error {}
+
+/** Stays shorter than this many hours are "short" for no-show grace (plan §1 defaults). */
+export const SHORT_NO_SHOW_HOURS = 3;
+/** Stays shorter than this many hours use the short unpaid hold (shortStayHoldMinutes). */
+export const SHORT_HOLD_HOURS = 24;
+
+export interface ExtendWithCapacityArgs {
+  bookingId: string;
+  roomTypeId: string;
+  /** Rooms of the type that can be sold (count − out of order, 0 when paused). */
+  sellable: number;
+  /** Optimistic guard: the check-out the caller priced against. */
+  expectedCheckOutAt: Date;
+  fromStatuses: BookingStatus[];
+  /** Added window to re-check: [old check-out, new blockedUntil). */
+  windowStart: Date;
+  newBlockedUntil: Date;
+  bookingUpdate: Prisma.BookingUpdateManyMutationInput;
+  extension: Omit<Prisma.BookingExtensionUncheckedCreateInput, 'bookingId'>;
+  /** Extra writes in the same transaction (payment capture, ledger). */
+  afterWrite?: (tx: Prisma.TransactionClient, extension: BookingExtension) => Promise<void>;
+}
 
 /** Thrown after repeated serialization conflicts; callers map it to a clean 409. */
 export class BookingConflictError extends Error {}
@@ -163,6 +188,47 @@ export class BookingsRepository {
     });
   }
 
+  /**
+   * Extend a stay (guest, desk or admin) under the room-type lock: re-check the
+   * ADDED window [old check-out, new blockedUntil) excluding the booking itself,
+   * then move check-out / blockedUntil, record the BookingExtension and run any
+   * extra writes (payment capture, ledger) atomically. Throws
+   * SlotUnavailableError when no room is free for the added hours and
+   * StaleBookingError when the booking moved meanwhile.
+   */
+  async extendWithCapacityCheck(
+    args: ExtendWithCapacityArgs,
+  ): Promise<{ booking: Booking; extension: BookingExtension }> {
+    return withSerializableRetry(this.prisma, async (tx) => {
+      await lockRoomType(tx, args.roomTypeId);
+      const intervals = await blockedIntervals(
+        tx,
+        args.roomTypeId,
+        args.windowStart,
+        args.newBlockedUntil,
+        args.bookingId,
+      );
+      if (peakConcurrent(intervals, args.windowStart, args.newBlockedUntil) >= args.sellable) {
+        throw new SlotUnavailableError();
+      }
+      const upd = await tx.booking.updateMany({
+        where: { id: args.bookingId, status: { in: args.fromStatuses }, checkOutAt: args.expectedCheckOutAt },
+        data: args.bookingUpdate,
+      });
+      if (upd.count === 0) throw new StaleBookingError();
+      const extension = await tx.bookingExtension.create({
+        data: { ...args.extension, bookingId: args.bookingId },
+      });
+      if (args.afterWrite) await args.afterWrite(tx, extension);
+      const booking = await tx.booking.findUnique({ where: { id: args.bookingId } });
+      return { booking: booking as Booking, extension };
+    });
+  }
+
+  findExtensions(bookingId: string): Promise<BookingExtension[]> {
+    return this.prisma.bookingExtension.findMany({ where: { bookingId }, orderBy: { createdAt: 'asc' } });
+  }
+
   update(id: string, data: Prisma.BookingUpdateInput): Promise<Booking> {
     return this.prisma.booking.update({ where: { id }, data });
   }
@@ -239,31 +305,61 @@ export class BookingsRepository {
   findForAnalytics(
     propertyId: string,
     since: Date,
-  ): Promise<Array<Pick<Booking, 'createdAt' | 'totalAmountPaise' | 'status' | 'bookingType'>>> {
+  ): Promise<
+    Array<Pick<Booking, 'createdAt' | 'totalAmountPaise' | 'status' | 'bookingType' | 'durationHours' | 'source'>>
+  > {
     return this.prisma.booking.findMany({
       where: { propertyId, createdAt: { gte: since } },
-      select: { createdAt: true, totalAmountPaise: true, status: true, bookingType: true },
+      select: {
+        createdAt: true,
+        totalAmountPaise: true,
+        status: true,
+        bookingType: true,
+        durationHours: true,
+        source: true,
+      },
       orderBy: { createdAt: 'asc' },
     });
   }
 
   // --- Scheduled lifecycle jobs (M3 spec §5) ---
 
-  findPendingPaymentTimedOut(cutoff: Date): Promise<Booking[]> {
+  /**
+   * Unpaid app bookings past their hold. Stays under 24 h are held until
+   * `shortCutoff` (created before it → expired), longer stays until `longCutoff`.
+   */
+  findPendingPaymentTimedOut(shortCutoff: Date, longCutoff: Date = shortCutoff): Promise<Booking[]> {
     return this.prisma.booking.findMany({
-      where: { status: BookingStatus.pending_payment, createdAt: { lt: cutoff } },
+      where: {
+        status: BookingStatus.pending_payment,
+        OR: [
+          { durationHours: { lt: SHORT_HOLD_HOURS }, createdAt: { lt: shortCutoff } },
+          { durationHours: { gte: SHORT_HOLD_HOURS }, createdAt: { lt: longCutoff } },
+        ],
+      },
     });
   }
 
-  findCheckedInPastCheckout(now: Date): Promise<Booking[]> {
+  /** checked_in stays whose check-out is at or before `cutoff` (caller passes now − 12 h). */
+  findCheckedInPastCheckout(cutoff: Date): Promise<Booking[]> {
     return this.prisma.booking.findMany({
-      where: { status: BookingStatus.checked_in, checkOutAt: { lte: now } },
+      where: { status: BookingStatus.checked_in, checkOutAt: { lte: cutoff } },
     });
   }
 
-  findConfirmedPastNoShowGrace(graceDeadline: Date): Promise<Booking[]> {
+  /**
+   * Confirmed bookings past their no-show grace: stays under 3 h use
+   * `shortDeadline` (now − 15 min), longer stays `longDeadline` (now − 30 min).
+   */
+  findConfirmedPastNoShowGrace(shortDeadline: Date, longDeadline: Date = shortDeadline): Promise<Booking[]> {
     return this.prisma.booking.findMany({
-      where: { status: BookingStatus.confirmed, checkInAt: { lt: graceDeadline } },
+      where: {
+        status: BookingStatus.confirmed,
+        OR: [
+          { durationHours: { lt: SHORT_NO_SHOW_HOURS }, checkInAt: { lt: shortDeadline } },
+          { durationHours: { gte: SHORT_NO_SHOW_HOURS }, checkInAt: { lt: longDeadline } },
+        ],
+      },
     });
   }
 }

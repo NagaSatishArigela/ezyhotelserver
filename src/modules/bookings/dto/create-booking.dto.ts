@@ -25,21 +25,30 @@ export class CreateBookingDto {
   @IsUUID()
   roomTypeId: string;
 
-  @ApiProperty({ enum: BookingType })
+  @ApiPropertyOptional({
+    enum: BookingType,
+    description:
+      'Optional label, derived from the hours (< 24 h hourly, else fullday). Old clients sending fullday with no hours get 24 h.',
+  })
+  @IsOptional()
   @IsEnum(BookingType)
-  bookingType: BookingType;
+  bookingType?: BookingType;
 
   @ApiProperty({ description: 'Requested check-in instant, ISO timestamp' })
   @IsDateString()
   checkInAt: string;
 
   @ApiPropertyOptional({
-    description: 'Required for hourly bookings; ignored for fullday (fixed at 24)',
+    description:
+      "Stay length in whole hours (hotel minimum up to the platform's longest stay, 168 h by default). Defaults to the hotel minimum, or 24 for a legacy fullday request.",
+    minimum: 1,
+    maximum: 720,
   })
   @IsOptional()
   @IsInt()
   @Min(1)
-  @Max(24)
+  // Hard ceiling only; the service enforces PlatformSettings.maxStayDays × 24 (7 days by default).
+  @Max(720)
   durationHours?: number;
 
   @ApiProperty({ description: 'Number of guests for this booking' })

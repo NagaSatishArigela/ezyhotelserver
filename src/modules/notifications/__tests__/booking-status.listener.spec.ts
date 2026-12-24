@@ -69,6 +69,30 @@ describe(BookingStatusListener.name, () => {
     });
   });
 
+  describe('walk-in bookings (no guest account)', () => {
+    it('still notifies the owner but sends no guest email', async () => {
+      listener.onModuleInit();
+      const handler = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_CONFIRMED)?.[1];
+
+      await handler({
+        bookingId: 'booking-2',
+        bookingRef: 'PPH-B-00002',
+        hotelId: 'prop-1',
+        ownerId: 'owner-1',
+        roomId: 'room-1',
+        guestUserId: null,
+        bookingType: 'hourly',
+        checkIn: '2026-06-15T10:00:00.000Z',
+        checkOut: '2026-06-15T13:00:00.000Z',
+        amountPaise: 100000,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(repo.create).toHaveBeenCalled();
+      expect(events.emit).not.toHaveBeenCalledWith(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, expect.anything());
+    });
+  });
+
   describe('booking.cancelled', () => {
     it('creates an owner notification with the reason and requests guest email delivery with the refund amount', async () => {
       listener.onModuleInit();

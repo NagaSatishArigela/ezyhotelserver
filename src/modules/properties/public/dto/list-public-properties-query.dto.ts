@@ -87,6 +87,15 @@ export class ListPublicPropertiesQueryDto {
   @IsIn([BookingType.hourly, BookingType.fullday])
   bookingType?: BookingType;
 
+  @ApiPropertyOptional({
+    enum: [1, 2],
+    description: 'Only hotels that take short stays: minimum stay at most this many hours (1 or 2)',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsIn([1, 2])
+  minHoursMax?: number;
+
   @ApiPropertyOptional({ enum: ['relevance', 'price_asc', 'price_desc', 'newest'] })
   @IsOptional()
   @IsIn(['relevance', 'price_asc', 'price_desc', 'newest'])

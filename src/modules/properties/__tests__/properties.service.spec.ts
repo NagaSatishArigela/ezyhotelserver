@@ -52,6 +52,17 @@ function buildProperty(overrides: Partial<Property> = {}): Property {
     defaultCheckinTime: null,
     defaultCheckoutTime: null,
     seatingCapacity: null,
+    cleaningBufferMinutes: 30,
+    checkinFrom: '06:00',
+    checkinTo: '22:00',
+    nightDesk: false,
+    requireGuestId: true,
+    managersSeeRevenue: false,
+    couplesWelcome: true,
+    localIdAccepted: false,
+    minGuestAge: 18,
+    dailyReportEmail: true,
+    whatsappAlerts: true,
     deletionRequestedAt: null,
     deletionScheduledFor: null,
     deletionTrack: null,
@@ -134,6 +145,9 @@ describe(PropertiesService.name, () => {
     replaceRoomTypes: jest.fn(),
     replacePhotos: jest.fn(),
     generateSubmissionRef: jest.fn(),
+    findRoomType: jest.fn(),
+    getRoomRateRules: jest.fn(),
+    updateRoomTypeGuarded: jest.fn(),
   };
   const compliance = {
     saveStep5: jest.fn(),
@@ -151,6 +165,11 @@ describe(PropertiesService.name, () => {
     service = new PropertiesService(repo as never, compliance as never, events as never);
     repo.replaceRoomTypes.mockResolvedValue(undefined);
     repo.replacePhotos.mockResolvedValue(undefined);
+    repo.getRoomRateRules.mockResolvedValue({
+      hourlyRateMinPaise: 10000,
+      hourlyRateMaxPaise: 500000,
+      dayToHourlyMinRatio: 4,
+    });
   });
 
   describe('createDraft', () => {
@@ -599,6 +618,152 @@ describe(PropertiesService.name, () => {
       expect(result.timeline[1]).toEqual({ label: 'Under Review', status: 'done', at: now });
       expect(result.timeline[2]).toEqual({ label: 'Decision', status: 'done', at: now });
       expect(result.timeline[3]).toEqual({ label: 'Live', status: 'done', at: now });
+    });
+  });
+  describe('step 3 rate rules (M11)', () => {
+    it('rejects a counted room whose full-day price is under 4× the hourly rate', async () => {
+      repo.findById.mockResolvedValue(buildProperty());
+      await expect(
+        service.saveStep('prop-1', 3, {
+          ...step3Hourly,
+          rooms: [{ type: RoomTypeCategory.ac, count: 2, hourlyRate: 500, fulldayRate: 1500, maxOccupancy: 2 }],
+        }),
+      ).rejects.toMatchObject({
+        response: { step: 3, errors: [expect.objectContaining({ field: 'rooms[0]' })] },
+      });
+      expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it('rejects an hourly rate outside ₹100–₹5,000 at submit', async () => {
+      repo.findById.mockResolvedValue(
+        buildProperty({
+          draftData: fullDraftData({
+            step3: { ...step3Hourly, rooms: [{ type: RoomTypeCategory.ac, count: 1, hourlyRate: 6000 }] },
+          }) as never,
+        }),
+      );
+      compliance.getSummary.mockResolvedValue(complianceSummary);
+      await expect(service.submit('prop-1')).rejects.toMatchObject({ response: { step: 3 } });
+    });
+  });
+
+  describe('owner settings (M11)', () => {
+    it('returns the desk and house settings', async () => {
+      repo.findById.mockResolvedValue(buildProperty({ nightDesk: true, cleaningBufferMinutes: 15 }));
+      const view = await service.getSettings('prop-1');
+      expect(view).toMatchObject({
+        cleaningBufferMinutes: 15,
+        checkinFrom: '06:00',
+        checkinTo: '22:00',
+        nightDesk: true,
+        requireGuestId: true,
+        managersSeeRevenue: false,
+        minGuestAge: 18,
+        whatsappAlerts: true,
+      });
+    });
+
+    it('saves only the fields sent', async () => {
+      repo.findById.mockResolvedValue(buildProperty());
+      repo.update.mockResolvedValue(buildProperty({ cleaningBufferMinutes: 45, nightDesk: true }));
+      const view = await service.updateSettings('prop-1', { cleaningBufferMinutes: 45, nightDesk: true, minBookingHours: 1 });
+      expect(repo.update).toHaveBeenCalledWith('prop-1', { cleaningBufferMinutes: 45, nightDesk: true, minBookingHours: 1 });
+      expect(view.cleaningBufferMinutes).toBe(45);
+    });
+
+    it('rejects a check-in window that starts and ends at the same time', async () => {
+      repo.findById.mockResolvedValue(buildProperty());
+      await expect(service.updateSettings('prop-1', { checkinTo: '06:00' })).rejects.toThrow(BadRequestException);
+      expect(repo.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('updateRoom (M11 rate rules and room-count guard)', () => {
+    const room = {
+      id: 'room-1',
+      propertyId: 'prop-1',
+      type: RoomTypeCategory.ac,
+      count: 3,
+      hourlyRatePaise: 50000,
+      fulldayRatePaise: 300000,
+      outOfOrderCount: 0,
+      isPaused: false,
+    };
+
+    beforeEach(() => {
+      repo.findById.mockResolvedValue(buildProperty({ status: PropertyStatus.approved }));
+      repo.findRoomType.mockResolvedValue(room);
+    });
+
+    it('rejects a new hourly rate that breaks the 4× rule with the saved day price', async () => {
+      await expect(service.updateRoom('prop-1', 'room-1', { hourlyRate: 1000 })).rejects.toThrow(BadRequestException);
+      expect(repo.updateRoomTypeGuarded).not.toHaveBeenCalled();
+    });
+
+    it('rejects an hourly rate above ₹5,000', async () => {
+      await expect(
+        service.updateRoom('prop-1', 'room-1', { hourlyRate: 5001, fulldayRate: 30000 }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('saves valid rates in paise', async () => {
+      repo.updateRoomTypeGuarded.mockResolvedValue({ kind: 'updated', room });
+      await service.updateRoom('prop-1', 'room-1', { hourlyRate: 600, fulldayRate: 2400 });
+      expect(repo.updateRoomTypeGuarded).toHaveBeenCalledWith(
+        'room-1',
+        'prop-1',
+        { hourlyRatePaise: 60000, fulldayRatePaise: 240000 },
+        undefined,
+        expect.any(Date),
+        expect.any(Function),
+      );
+    });
+
+    it('does not re-check rates when only the count changes', async () => {
+      repo.updateRoomTypeGuarded.mockResolvedValue({ kind: 'updated', room });
+      await service.updateRoom('prop-1', 'room-1', { count: 4 });
+      expect(repo.getRoomRateRules).not.toHaveBeenCalled();
+    });
+
+    it('refuses to lower the count below the peak of future bookings and lists the clashes', async () => {
+      const clashRow = {
+        bookingRef: 'PPH-B-1',
+        checkInAt: new Date('2027-01-01T08:00:00.000Z'),
+        checkOutAt: new Date('2027-01-01T10:00:00.000Z'),
+        blockedUntil: new Date('2027-01-01T10:30:00.000Z'),
+      };
+      repo.updateRoomTypeGuarded.mockResolvedValue({ kind: 'clash', peak: 2, rows: [clashRow] });
+
+      await expect(service.updateRoom('prop-1', 'room-1', { count: 1 })).rejects.toMatchObject({
+        response: {
+          peak: 2,
+          clashes: [{ bookingRef: 'PPH-B-1', checkInAt: clashRow.checkInAt, checkOutAt: clashRow.checkOutAt }],
+        },
+      });
+    });
+
+    it('passes a guard that finds the clashing stays', async () => {
+      repo.updateRoomTypeGuarded.mockResolvedValue({ kind: 'updated', room });
+      await service.updateRoom('prop-1', 'room-1', { count: 1 });
+      const guard = repo.updateRoomTypeGuarded.mock.calls[0][5];
+      const future = (from: string, to: string, ref: string) => ({
+        bookingRef: ref,
+        checkInAt: new Date(`2099-01-01T${from}:00.000Z`),
+        checkOutAt: new Date(`2099-01-01T${to}:00.000Z`),
+        blockedUntil: new Date(`2099-01-01T${to}:00.000Z`),
+      });
+      expect(guard([future('08:00', '10:00', 'A'), future('12:00', '14:00', 'B')], 1)).toBeNull();
+      expect(guard([future('08:00', '10:00', 'A'), future('09:00', '11:00', 'B')], 1)).toMatchObject({ peak: 2 });
+    });
+
+    it('409s when the count would drop below the out-of-order rooms', async () => {
+      repo.updateRoomTypeGuarded.mockResolvedValue({ kind: 'below_out_of_order', outOfOrderCount: 2 });
+      await expect(service.updateRoom('prop-1', 'room-1', { count: 1 })).rejects.toThrow(ConflictException);
+    });
+
+    it('404s for a room of another property', async () => {
+      repo.updateRoomTypeGuarded.mockResolvedValue({ kind: 'not_found' });
+      await expect(service.updateRoom('prop-1', 'room-x', { count: 1 })).rejects.toThrow(NotFoundException);
     });
   });
 });

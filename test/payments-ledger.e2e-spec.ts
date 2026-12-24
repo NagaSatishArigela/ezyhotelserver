@@ -28,6 +28,16 @@ import { resetDatabase } from './utils/reset-database';
  *   • capture posts a balanced double-entry ledger transaction
  *   • a forged signature is rejected and captures nothing
  */
+// M11: app check-ins start on the hour or half hour (IST window is opened with
+// nightDesk on the seeded properties so the suite runs at any time of day).
+function nextHalfHour(minutesAhead: number): Date {
+  const d = new Date(Date.now() + minutesAhead * 60 * 1000);
+  d.setUTCSeconds(0, 0);
+  const m = d.getUTCMinutes();
+  if (m % 30 !== 0) d.setUTCMinutes(m + (30 - (m % 30)));
+  return d;
+}
+
 describe('Payments + Ledger (e2e)', () => {
   let app: INestApplication;
   let prisma: PrismaService;
@@ -90,6 +100,7 @@ describe('Payments + Ledger (e2e)', () => {
         status: PropertyStatus.approved,
         bookingPolicy: BookingPolicy.both,
         minBookingHours: 3,
+        nightDesk: true,
         amenities: [],
       },
     });
@@ -113,7 +124,7 @@ describe('Payments + Ledger (e2e)', () => {
       propertyId,
       roomTypeId,
       bookingType: BookingType.hourly,
-      checkInAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      checkInAt: nextHalfHour(5).toISOString(),
       durationHours: 3,
       guestCount: 2,
     };
@@ -126,7 +137,7 @@ describe('Payments + Ledger (e2e)', () => {
     const property = await seedProperty(owner);
     const roomType = await seedRoomType(property.id);
 
-    // base = 100_000 × 3 = 300_000; gst = 54_000; total = 354_000
+    // base = 100_000 × 3 = 300_000; gst 5 % (day ₹6,000 ≤ ₹7,500) = 15_000; total = 315_000
     // commission = 15% × base = 45_000; ownerPayable = 255_000
     const createRes = await request(app.getHttpServer())
       .post('/bookings')
@@ -136,16 +147,16 @@ describe('Payments + Ledger (e2e)', () => {
 
     const booking = createRes.body;
     expect(booking.baseAmountPaise).toBe(300_000);
-    expect(booking.gstAmountPaise).toBe(54_000);
+    expect(booking.gstAmountPaise).toBe(15_000);
     expect(booking.platformFeePaise).toBe(45_000); // commission actually captured
-    expect(booking.totalAmountPaise).toBe(354_000); // guest pays base + GST only
+    expect(booking.totalAmountPaise).toBe(315_000); // guest pays base + GST only
 
     // Step 1 — order
     const orderRes = await request(app.getHttpServer())
       .post(`/bookings/${booking.id}/payment/order`)
       .set('Authorization', `Bearer ${token}`)
       .expect(201);
-    expect(orderRes.body.amountPaise).toBe(354_000);
+    expect(orderRes.body.amountPaise).toBe(315_000);
     const { orderId } = orderRes.body;
 
     // Step 2 — sandbox checkout signs the payment
@@ -178,15 +189,15 @@ describe('Payments + Ledger (e2e)', () => {
     const sum = (acc: LedgerAccount, dir: LedgerDirection) =>
       entries.filter((e) => e.account === acc && e.direction === dir).reduce((s, e) => s + e.amountPaise, 0);
 
-    expect(sum(LedgerAccount.guest_clearing, LedgerDirection.debit)).toBe(354_000);
+    expect(sum(LedgerAccount.guest_clearing, LedgerDirection.debit)).toBe(315_000);
     expect(sum(LedgerAccount.owner_payable, LedgerDirection.credit)).toBe(255_000);
     expect(sum(LedgerAccount.platform_commission, LedgerDirection.credit)).toBe(45_000);
-    expect(sum(LedgerAccount.gst_payable, LedgerDirection.credit)).toBe(54_000);
+    expect(sum(LedgerAccount.gst_payable, LedgerDirection.credit)).toBe(15_000);
 
     const totalDebit = entries.filter((e) => e.direction === LedgerDirection.debit).reduce((s, e) => s + e.amountPaise, 0);
     const totalCredit = entries.filter((e) => e.direction === LedgerDirection.credit).reduce((s, e) => s + e.amountPaise, 0);
     expect(totalDebit).toBe(totalCredit); // double-entry invariant
-    expect(totalDebit).toBe(354_000);
+    expect(totalDebit).toBe(315_000);
   });
 
   it('rejects a forged signature, captures nothing, and posts no ledger', async () => {

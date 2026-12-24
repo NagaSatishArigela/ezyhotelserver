@@ -12,8 +12,9 @@ import {
   RoomTypeCategory,
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../../common/events/domain-events';
-import { BookingsRepository, SlotUnavailableError } from '../bookings.repository';
-import { BookingsService } from '../bookings.service';
+import { BookingConflictError, BookingsRepository, SlotUnavailableError } from '../bookings.repository';
+import { BookingsService, calculateBookingRefund, lengthBucket } from '../bookings.service';
+import { PricingService } from '../pricing/pricing.service';
 
 const now = new Date('2026-06-11T12:00:00.000Z');
 
@@ -53,6 +54,10 @@ function buildProperty(overrides: Partial<Property> = {}): Property {
     defaultCheckinTime: null,
     defaultCheckoutTime: null,
     seatingCapacity: null,
+    cleaningBufferMinutes: 30,
+    checkinFrom: '06:00',
+    checkinTo: '22:00',
+    nightDesk: false,
     deletionRequestedAt: null,
     deletionScheduledFor: null,
     deletionTrack: null,
@@ -70,6 +75,8 @@ function buildRoomType(overrides: Partial<RoomType> = {}): RoomType {
     hourlyRatePaise: 80000,
     fulldayRatePaise: 500000,
     maxOccupancy: 4,
+    outOfOrderCount: 0,
+    isPaused: false,
     createdAt: now,
     updatedAt: now,
     ...overrides,
@@ -87,12 +94,13 @@ function buildBooking(overrides: Partial<Booking> = {}): Booking {
     bookingType: BookingType.hourly,
     checkInAt: new Date('2026-06-11T15:00:00.000Z'),
     checkOutAt: new Date('2026-06-11T18:00:00.000Z'),
+    blockedUntil: new Date('2026-06-11T18:30:00.000Z'),
     durationHours: 3,
     guestCount: 2,
     baseAmountPaise: 240000,
-    gstAmountPaise: 43200,
-    platformFeePaise: 0,
-    totalAmountPaise: 283200,
+    gstAmountPaise: 12000,
+    platformFeePaise: 36000,
+    totalAmountPaise: 252000,
     status: BookingStatus.pending_payment,
     paymentStatus: PaymentStatus.pending,
     paymentRef: null,
@@ -125,28 +133,48 @@ describe(BookingsService.name, () => {
     findPendingPaymentTimedOut: jest.fn(),
     findCheckedInPastCheckout: jest.fn(),
     findConfirmedPastNoShowGrace: jest.fn(),
+    findForAnalytics: jest.fn(),
+    dashboardStats: jest.fn(),
   };
   const events = {
     emit: jest.fn(),
     on: jest.fn(),
   };
-  const platformConfig = {
-    getMoneyConfig: jest.fn(),
-    commissionPaise: jest.fn((base: number, pct: number) => Math.round((base * pct) / 100)),
+  // PlatformSettings as stored (Decimals read through Number()). The real
+  // PricingService runs on top, so these tests exercise the actual rules.
+  const settings = {
+    id: 'singleton',
+    commissionPct: 15,
+    walkInCommissionPct: 0,
+    minBookingHours: 1,
+    maxStayDays: 7,
+    shortStayHoldMinutes: 10,
+    hourlyRateMinPaise: 10000,
+    hourlyRateMaxPaise: 500000,
+    dayToHourlyMinRatio: 4,
+    gstThresholdPaise: 750000,
+    gstLowPct: 5,
+    gstHighPct: 18,
+    gstHourlyBasis: 'room_day_price',
+  };
+  const prisma = {
+    platformSettings: { upsert: jest.fn() },
+    booking: { findMany: jest.fn() },
   };
 
   let service: BookingsService;
 
   beforeEach(() => {
     jest.clearAllMocks();
-    platformConfig.getMoneyConfig.mockResolvedValue({
-      commissionPct: 15,
-      tdsPct: 1,
-      payoutDayOfWeek: 1,
-      cancellationWindowHours: 24,
-    });
-    platformConfig.commissionPaise.mockImplementation((base: number, pct: number) => Math.round((base * pct) / 100));
-    service = new BookingsService(repo as unknown as BookingsRepository, events as never, platformConfig as never);
+    prisma.platformSettings.upsert.mockResolvedValue(settings);
+    prisma.booking.findMany.mockResolvedValue([]);
+    const pricing = new PricingService(prisma as never);
+    service = new BookingsService(
+      repo as unknown as BookingsRepository,
+      events as never,
+      pricing,
+      prisma as never,
+    );
   });
 
   describe('getAvailability', () => {
@@ -164,22 +192,44 @@ describe(BookingsService.name, () => {
       );
     });
 
-    it('returns total rooms and booked intervals', async () => {
-      repo.findRoomType.mockResolvedValue(buildRoomType());
+    it('returns rooms and blocked intervals for the IST day', async () => {
+      repo.findRoomType.mockResolvedValue(buildRoomType({ outOfOrderCount: 1 }));
       repo.findOverlappingForAvailability.mockResolvedValue([
-        { checkInAt: new Date('2026-06-15T10:00:00.000Z'), checkOutAt: new Date('2026-06-15T13:00:00.000Z') },
+        {
+          checkInAt: new Date('2026-06-15T10:00:00.000Z'),
+          checkOutAt: new Date('2026-06-15T13:00:00.000Z'),
+          blockedUntil: new Date('2026-06-15T13:30:00.000Z'),
+        },
       ]);
 
       const result = await service.getAvailability('prop-1', 'room-1', '2026-06-15');
 
+      // IST day 2026-06-15 = [2026-06-14T18:30Z, 2026-06-15T18:30Z)
+      expect(repo.findOverlappingForAvailability).toHaveBeenCalledWith(
+        'room-1',
+        new Date('2026-06-14T18:30:00.000Z'),
+        new Date('2026-06-15T18:30:00.000Z'),
+      );
       expect(result).toEqual({
         roomTypeId: 'room-1',
         date: '2026-06-15',
         totalRooms: 2,
+        sellableRooms: 1,
         bookedIntervals: [
-          { checkInAt: new Date('2026-06-15T10:00:00.000Z'), checkOutAt: new Date('2026-06-15T13:00:00.000Z') },
+          {
+            checkInAt: new Date('2026-06-15T10:00:00.000Z'),
+            checkOutAt: new Date('2026-06-15T13:00:00.000Z'),
+            blockedUntil: new Date('2026-06-15T13:30:00.000Z'),
+          },
         ],
       });
+    });
+
+    it('rejects a date that is not YYYY-MM-DD', async () => {
+      repo.findRoomType.mockResolvedValue(buildRoomType());
+      await expect(service.getAvailability('prop-1', 'room-1', '2026-06-15T00:00:00Z')).rejects.toThrow(
+        BadRequestException,
+      );
     });
   });
 
@@ -265,39 +315,177 @@ describe(BookingsService.name, () => {
       );
     });
 
+    it('accepts a 1-hour stay when the hotel picked a 1-hour minimum', async () => {
+      repo.findProperty.mockResolvedValue(buildProperty({ minBookingHours: 1 }));
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking({ durationHours: 1 }));
+      await service.createBooking('guest-1', { ...baseDto, durationHours: 1 });
+      expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
+        expect.objectContaining({ durationHours: 1, baseAmountPaise: 80000 }),
+        'room-1',
+        2,
+        expect.any(Date),
+        expect.any(Date),
+      );
+    });
+
+    it('never lets the hotel minimum go below the platform floor', async () => {
+      prisma.platformSettings.upsert.mockResolvedValue({ ...settings, minBookingHours: 2 });
+      repo.findProperty.mockResolvedValue(buildProperty({ minBookingHours: 1 }));
+      await expect(service.createBooking('guest-1', { ...baseDto, durationHours: 1 })).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('rejects a check-in that is not on the hour or half hour', async () => {
+      await expect(
+        service.createBooking('guest-1', { ...baseDto, checkInAt: '2026-06-15T10:15:00.000Z' }),
+      ).rejects.toThrow(BadRequestException);
+      expect(repo.createWithOverlapCheck).not.toHaveBeenCalled();
+    });
+
+    it('rejects a check-in outside the IST window unless the hotel has a night desk', async () => {
+      // 17:00 UTC = 22:30 IST, after the default 22:00 cut-off.
+      const late = { ...baseDto, checkInAt: '2026-06-15T17:00:00.000Z' };
+      await expect(service.createBooking('guest-1', late)).rejects.toThrow(BadRequestException);
+
+      repo.findProperty.mockResolvedValue(buildProperty({ nightDesk: true }));
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
+      await expect(service.createBooking('guest-1', late)).resolves.toBeDefined();
+    });
+
+    it('rejects stays longer than maxStayDays', async () => {
+      await expect(service.createBooking('guest-1', { ...baseDto, durationHours: 169 })).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('enforces the booking policy by stay length', async () => {
+      repo.findProperty.mockResolvedValue(buildProperty({ bookingPolicy: BookingPolicy.hourly }));
+      await expect(service.createBooking('guest-1', { ...baseDto, durationHours: 24 })).rejects.toThrow(
+        BadRequestException,
+      );
+
+      repo.findProperty.mockResolvedValue(buildProperty({ bookingPolicy: BookingPolicy.fullday }));
+      await expect(service.createBooking('guest-1', { ...baseDto, durationHours: 25 })).rejects.toThrow(
+        BadRequestException,
+      );
+
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking({ bookingType: BookingType.fullday }));
+      await expect(service.createBooking('guest-1', { ...baseDto, durationHours: 48 })).resolves.toBeDefined();
+    });
+
+    it('returns 409 without writing when the room type is paused', async () => {
+      repo.findRoomType.mockResolvedValue(buildRoomType({ isPaused: true }));
+      await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(ConflictException);
+      expect(repo.createWithOverlapCheck).not.toHaveBeenCalled();
+    });
+
+    it('passes the sellable count (count − out of order) to the capacity check', async () => {
+      repo.findRoomType.mockResolvedValue(buildRoomType({ count: 3, outOfOrderCount: 1 }));
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
+      await service.createBooking('guest-1', baseDto);
+      expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
+        expect.anything(),
+        'room-1',
+        2,
+        expect.any(Date),
+        expect.any(Date),
+      );
+    });
+
+    it('caps a long hourly stay at the full-day price', async () => {
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
+      await service.createBooking('guest-1', { ...baseDto, durationHours: 10 });
+      expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseAmountPaise: 500000, // min(10 × 80000, 500000)
+          bookingType: BookingType.hourly,
+          pricingSnapshot: expect.objectContaining({ capApplied: true, hours: 10 }),
+        }),
+        'room-1',
+        2,
+        expect.any(Date),
+        expect.any(Date),
+      );
+    });
+
+    it('prices a 26-hour stay as 1 day + 2 hours and labels it fullday', async () => {
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
+      await service.createBooking('guest-1', { ...baseDto, durationHours: 26 });
+      expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseAmountPaise: 500000 + 2 * 80000,
+          bookingType: BookingType.fullday,
+          durationHours: 26,
+          fullDays: 1,
+          extraHours: 2,
+        }),
+        'room-1',
+        2,
+        new Date('2026-06-15T10:00:00.000Z'),
+        new Date('2026-06-16T12:30:00.000Z'),
+      );
+    });
+
+    it('uses the high GST slab when the room day price is above the threshold', async () => {
+      repo.findRoomType.mockResolvedValue(buildRoomType({ hourlyRatePaise: 200000, fulldayRatePaise: 1000000 }));
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
+      await service.createBooking('guest-1', baseDto);
+      expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
+        expect.objectContaining({ baseAmountPaise: 600000, gstRatePct: 18, gstAmountPaise: 108000 }),
+        'room-1',
+        2,
+        expect.any(Date),
+        expect.any(Date),
+      );
+    });
+
     it('throws 400 if guestCount exceeds maxOccupancy', async () => {
       await expect(
         service.createBooking('guest-1', { ...baseDto, guestCount: 10 }),
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('throws 400 if the relevant room rate is not configured', async () => {
+    it('throws 400 if a full-day-only room is booked by the hour', async () => {
       repo.findRoomType.mockResolvedValue(buildRoomType({ hourlyRatePaise: null }));
       await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(BadRequestException);
     });
 
-    it('calculates base/GST/commission/total and persists pricing for an hourly booking', async () => {
+    it('throws 400 if the room type has no prices at all', async () => {
+      repo.findRoomType.mockResolvedValue(buildRoomType({ hourlyRatePaise: null, fulldayRatePaise: null }));
+      await expect(service.createBooking('guest-1', { ...baseDto, durationHours: 24 })).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('calculates base/GST slab/commission/total, blockedUntil and the snapshot for an hourly booking', async () => {
       repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
 
       await service.createBooking('guest-1', baseDto);
 
       expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
         expect.objectContaining({
-          baseAmountPaise: 240000, // 80000 * 3
-          gstAmountPaise: 43200, // round(240000 * 0.18)
+          baseAmountPaise: 240000, // 80000 * 3, under the ₹5,000 day cap
+          gstRatePct: 5, // day price ₹5,000 ≤ ₹7,500 → 5 %
+          gstAmountPaise: 12000,
           platformFeePaise: 36000, // 15% commission on base — deducted from owner payout, not added to guest total
-          totalAmountPaise: 283200, // base + GST only (guest is not charged commission)
+          totalAmountPaise: 252000, // base + GST only (guest is not charged commission)
           bookingType: BookingType.hourly,
           durationHours: 3,
+          fullDays: 0,
+          extraHours: 3,
+          checkOutAt: new Date('2026-06-15T13:00:00.000Z'),
+          blockedUntil: new Date('2026-06-15T13:30:00.000Z'), // + 30-min cleaning buffer
+          pricingSnapshot: expect.objectContaining({ model: 'capped_hourly_v1', gstBasis: 'room_day_price' }),
         }),
         'room-1',
         2,
         new Date('2026-06-15T10:00:00.000Z'),
-        new Date('2026-06-15T13:00:00.000Z'),
+        new Date('2026-06-15T13:30:00.000Z'),
       );
     });
 
-    it('uses the fullday rate and a fixed 24-hour duration for fullday bookings', async () => {
+    it('books 24 hours at the full-day price for a legacy fullday request without hours', async () => {
       repo.createWithOverlapCheck.mockResolvedValue(buildBooking({ bookingType: BookingType.fullday }));
 
       await service.createBooking('guest-1', { ...baseDto, bookingType: BookingType.fullday, durationHours: undefined });
@@ -306,17 +494,37 @@ describe(BookingsService.name, () => {
         expect.objectContaining({
           baseAmountPaise: 500000,
           durationHours: 24,
+          bookingType: BookingType.fullday,
         }),
         'room-1',
         2,
         new Date('2026-06-15T10:00:00.000Z'),
-        new Date('2026-06-16T10:00:00.000Z'),
+        new Date('2026-06-16T10:30:00.000Z'),
+      );
+    });
+
+    it('derives the booking type from the hours when it is omitted', async () => {
+      repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
+      await service.createBooking('guest-1', { ...baseDto, bookingType: undefined, durationHours: 48 });
+      expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
+        expect.objectContaining({ bookingType: BookingType.fullday, fullDays: 2, baseAmountPaise: 1000000 }),
+        'room-1',
+        2,
+        expect.any(Date),
+        expect.any(Date),
       );
     });
 
     it('returns 409 Conflict when the slot is already fully booked', async () => {
       repo.createWithOverlapCheck.mockRejectedValue(new SlotUnavailableError());
       await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(ConflictException);
+    });
+
+    it('returns the same 409 when the serializable transaction keeps conflicting', async () => {
+      repo.createWithOverlapCheck.mockRejectedValue(new BookingConflictError());
+      await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(
+        'This slot was just booked. Please choose another time.',
+      );
     });
 
     it('emits booking.created on success', async () => {
@@ -555,6 +763,7 @@ describe(BookingsService.name, () => {
       const booking = buildBooking({
         status: BookingStatus.confirmed,
         bookingType: BookingType.fullday,
+        durationHours: 24,
         checkInAt: new Date('2026-06-11T15:00:00.000Z'),
         totalAmountPaise: 590000,
       });
@@ -576,6 +785,7 @@ describe(BookingsService.name, () => {
       const booking = buildBooking({
         status: BookingStatus.confirmed,
         bookingType: BookingType.fullday,
+        durationHours: 24,
         checkInAt: new Date('2026-06-11T15:00:00.000Z'),
         totalAmountPaise: 590000,
       });
@@ -615,6 +825,8 @@ describe(BookingsService.name, () => {
 
       const count = await service.runAutoCheckout(now);
 
+      // Only stays 12 h past check-out are closed; the desk handles overdue guests.
+      expect(repo.findCheckedInPastCheckout).toHaveBeenCalledWith(new Date(now.getTime() - 12 * 60 * 60 * 1000));
       expect(repo.updateIfStatus).toHaveBeenCalledWith(due.id, [BookingStatus.checked_in], {
         status: BookingStatus.completed,
         checkedOutAt: due.checkOutAt,
@@ -641,7 +853,11 @@ describe(BookingsService.name, () => {
 
       const count = await service.runNoShowDetection(now);
 
-      expect(repo.findConfirmedPastNoShowGrace).toHaveBeenCalledWith(new Date(now.getTime() - 30 * 60 * 1000));
+      // 15 min for stays under 3 h, 30 min otherwise.
+      expect(repo.findConfirmedPastNoShowGrace).toHaveBeenCalledWith(
+        new Date(now.getTime() - 15 * 60 * 1000),
+        new Date(now.getTime() - 30 * 60 * 1000),
+      );
       expect(repo.updateIfStatus).toHaveBeenCalledWith(due.id, [BookingStatus.confirmed], {
         status: BookingStatus.no_show,
         noShowAt: now,
@@ -668,7 +884,11 @@ describe(BookingsService.name, () => {
 
       const count = await service.runPaymentTimeouts(now);
 
-      expect(repo.findPendingPaymentTimedOut).toHaveBeenCalledWith(new Date(now.getTime() - 30 * 60 * 1000));
+      // shortStayHoldMinutes (10) for stays under 24 h, 30 min otherwise.
+      expect(repo.findPendingPaymentTimedOut).toHaveBeenCalledWith(
+        new Date(now.getTime() - 10 * 60 * 1000),
+        new Date(now.getTime() - 30 * 60 * 1000),
+      );
       expect(repo.updateIfStatus).toHaveBeenCalledWith(due.id, [BookingStatus.pending_payment], {
         status: BookingStatus.cancelled,
         cancelledAt: now,
@@ -743,6 +963,155 @@ describe(BookingsService.name, () => {
 
       await expect(service.createBooking('guest-2', baseDto)).rejects.toThrow();
       expect(events.emit).not.toHaveBeenCalledWith(DOMAIN_EVENTS.BOOKING_CREATED, expect.anything());
+    });
+  });
+  describe('calculateBookingRefund (by stay length, not the label)', () => {
+    afterEach(() => jest.useRealTimers());
+
+    it('uses the under-24 h rule for a short stay even if it is labelled fullday', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-06-11T00:00:00.000Z')); // 15 h before check-in
+      const b = buildBooking({ bookingType: BookingType.fullday, durationHours: 5, totalAmountPaise: 100000 });
+      expect(calculateBookingRefund(b)).toBe(100000);
+    });
+
+    it('uses the 24 h+ rule (50 % inside 24 h) for multi-day stays', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-06-11T00:00:00.000Z'));
+      const b = buildBooking({ bookingType: BookingType.hourly, durationHours: 26, totalAmountPaise: 100001 });
+      expect(calculateBookingRefund(b)).toBe(50000);
+    });
+  });
+
+  describe('checkIn grace by stay length', () => {
+    afterEach(() => jest.useRealTimers());
+
+    it('closes the window after 15 minutes for stays under 3 hours', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-06-11T15:16:00.000Z'));
+      repo.findById.mockResolvedValue(
+        buildBooking({ status: BookingStatus.confirmed, qrCode: 'valid-token', durationHours: 2 }),
+      );
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, 'guest-1')).rejects.toThrow(
+        ConflictException,
+      );
+    });
+
+    it('does not let a walk-in booking (no guest account) be checked in by a guest', async () => {
+      repo.findById.mockResolvedValue(buildBooking({ guestId: null, status: BookingStatus.confirmed }));
+      await expect(service.checkIn('booking-1', { qrCode: 'x' }, 'guest-1')).rejects.toThrow(NotFoundException);
+      await expect(service.cancel('booking-1', 'guest-1', {})).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('public quote and availability', () => {
+    beforeEach(() => {
+      jest.useFakeTimers().setSystemTime(now);
+      repo.findProperty.mockResolvedValue(buildProperty());
+      repo.findRoomType.mockResolvedValue(buildRoomType());
+    });
+    afterEach(() => jest.useRealTimers());
+
+    it('quotes a capped price with GST and the allowed range, without the internal snapshot', async () => {
+      const q = await service.getPublicQuote('prop-1', 'room-1', 8);
+      expect(q).toEqual(
+        expect.objectContaining({
+          hours: 8,
+          basePaise: 500000,
+          capApplied: true,
+          gstRatePct: 5,
+          gstPaise: 25000,
+          totalPaise: 525000,
+          capFromHours: 7,
+          minHours: 3,
+          maxHours: 168,
+        }),
+      );
+      expect(q).not.toHaveProperty('snapshot');
+    });
+
+    it('rejects a stay below the hotel minimum', async () => {
+      await expect(service.getPublicQuote('prop-1', 'room-1', 2)).rejects.toThrow(BadRequestException);
+    });
+
+    it('404s for a property that is not live', async () => {
+      repo.findProperty.mockResolvedValue(buildProperty({ isActive: false }));
+      await expect(service.getPublicQuote('prop-1', 'room-1', 3)).rejects.toThrow(NotFoundException);
+    });
+
+    it('lists 30-minute start times in the IST window with the longest stay that fits', async () => {
+      // One of two rooms is busy 10:00–13:00 IST on 2026-06-15; the other from 12:00 IST.
+      prisma.booking.findMany.mockResolvedValue([
+        { checkInAt: new Date('2026-06-15T04:30:00.000Z'), blockedUntil: new Date('2026-06-15T07:30:00.000Z') },
+        { checkInAt: new Date('2026-06-15T06:30:00.000Z'), blockedUntil: new Date('2026-06-20T00:00:00.000Z') },
+      ]);
+
+      const result = await service.getPublicAvailability('prop-1', 'room-1', '2026-06-15');
+
+      expect(result).toEqual(expect.objectContaining({ date: '2026-06-15', roomTypeId: 'room-1', minHours: 3, maxHours: 168 }));
+      expect(result.slots[0]).toEqual({
+        startAt: '2026-06-15T00:30:00.000Z',
+        label: '6:00 AM',
+        maxHours: 5, // 06:00 + 5 h + 30-min buffer = 11:30 < 12:00 IST
+        fromPricePaise: 240000,
+      });
+      expect(result.slots.every((slot) => slot.maxHours >= 3)).toBe(true);
+    });
+  });
+
+  describe('previewPricing', () => {
+    it('checks the rates against PlatformSettings and previews capped prices', async () => {
+      const r = await service.previewPricing({ hourlyRatePaise: 50000, fulldayRatePaise: 150000, hours: [3, 6] });
+      expect(r.errors).toHaveLength(1); // day price under 4× hourly
+      expect(r.capFromHours).toBe(3);
+      expect(r.quotes.map((q) => q.basePaise)).toEqual([150000, 150000]);
+    });
+  });
+
+  describe('owner analytics and dashboard', () => {
+    it('groups revenue by IST day and reports the length mix and average hours', async () => {
+      repo.findForAnalytics.mockResolvedValue([
+        // 19:00 UTC on the 10th is 00:30 IST on the 11th
+        { createdAt: new Date('2026-06-10T19:00:00.000Z'), totalAmountPaise: 1000, status: BookingStatus.completed, bookingType: BookingType.hourly, durationHours: 2, source: 'app' },
+        { createdAt: new Date('2026-06-11T05:00:00.000Z'), totalAmountPaise: 2000, status: BookingStatus.confirmed, bookingType: BookingType.hourly, durationHours: 5, source: 'walk_in' },
+        { createdAt: new Date('2026-06-11T06:00:00.000Z'), totalAmountPaise: 3000, status: BookingStatus.completed, bookingType: BookingType.fullday, durationHours: 26, source: 'app' },
+        { createdAt: new Date('2026-06-11T07:00:00.000Z'), totalAmountPaise: 9999, status: BookingStatus.cancelled, bookingType: BookingType.hourly, durationHours: 3, source: 'app' },
+      ]);
+
+      const r = await service.getOwnerAnalytics('prop-1', 30);
+
+      expect(r.revenueByDay).toEqual([{ date: '2026-06-11', revenuePaise: 6000 }]);
+      expect(r.lengthMix).toEqual({ '<3h': 1, '3–6h': 1, '6–12h': 0, '12–24h': 0, 'multi-day': 1 });
+      expect(r.totals.avgHours).toBe(11);
+      expect(r.bySource).toEqual({ app: 3, walk_in: 1 });
+    });
+
+    it('lengthBucket edges', () => {
+      expect(lengthBucket(2)).toBe('<3h');
+      expect(lengthBucket(3)).toBe('3–6h');
+      expect(lengthBucket(6)).toBe('6–12h');
+      expect(lengthBucket(12)).toBe('12–24h');
+      expect(lengthBucket(24)).toBe('12–24h');
+      expect(lengthBucket(25)).toBe('multi-day');
+    });
+
+    it('uses the IST day for "today" and hides revenue when asked', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-06-10T20:00:00.000Z')); // 01:30 IST on the 11th
+      repo.dashboardStats.mockResolvedValue({ total: 1, today: 1, upcoming: 0, completed: 0, revenuePaise: 5000 });
+      repo.findManyByProperty.mockResolvedValue([[buildBooking()], 1]);
+
+      const visible = await service.getOwnerDashboard('prop-1');
+      expect(repo.dashboardStats).toHaveBeenCalledWith(
+        'prop-1',
+        new Date('2026-06-10T18:30:00.000Z'),
+        new Date('2026-06-11T18:29:59.999Z'),
+        expect.any(Date),
+        expect.any(Date),
+      );
+      expect(visible.revenuePaise).toBe(5000);
+      expect(visible.businessDate).toBe('2026-06-11');
+
+      const hidden = await service.getOwnerDashboard('prop-1', { hideRevenue: true });
+      expect(hidden.revenuePaise).toBeNull();
+      expect(hidden.recent[0].totalAmountPaise).toBeNull();
+      jest.useRealTimers();
     });
   });
 });
