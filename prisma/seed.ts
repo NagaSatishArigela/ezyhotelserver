@@ -1,5 +1,6 @@
 import { GlobalRole, PrismaClient, UserStatus } from '@prisma/client'
 import * as bcrypt from 'bcrypt'
+import { assertNotProduction, requiredSeedPassword } from '../src/common/seed/seed-guard'
 
 const prisma = new PrismaClient()
 
@@ -24,20 +25,17 @@ async function upsertUser(
 }
 
 async function main() {
-  // Guard: never seed demo super-admin/admin credentials into a production DB.
-  // A real environment must provision its first super-admin out-of-band.
-  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PROD_SEED !== 'true') {
-    throw new Error(
-      'Refusing to seed in production. Set ALLOW_PROD_SEED=true only if you really intend this.',
-    )
-  }
+  // Guards (security review H4): never in production (no override), and no
+  // built-in passwords — every demo account's password is set via its SEED_*
+  // variable. All are checked before anything is written.
+  assertNotProduction('prisma/seed.ts')
+  const adminPassword = requiredSeedPassword('SEED_ADMIN_PASSWORD')
+  const ownerPassword = requiredSeedPassword('SEED_OWNER_PASSWORD')
+  const supportPassword = requiredSeedPassword('SEED_SUPPORT_PASSWORD')
 
   console.log('🌱 Seeding EzyHotels database…')
 
-  // Credentials come from env so they are never hard-coded/committed; the
-  // literals below are dev-only conveniences.
-  const DEFAULT_PASSWORD = process.env.SEED_ADMIN_PASSWORD ?? 'Admin@123!'
-  const hash = await bcrypt.hash(DEFAULT_PASSWORD, 12)
+  const hash = await bcrypt.hash(adminPassword, 12)
 
   const superAdmin = await upsertUser('superadmin@ezyhotels.com', '9000000001', 'Super Admin', GlobalRole.SUPER_ADMIN, hash)
   console.log('  ✅ Super admin:', superAdmin.email)
@@ -45,12 +43,10 @@ async function main() {
   const admin = await upsertUser('admin@ezyhotels.com', '9000000002', 'Platform Admin', GlobalRole.ADMIN, hash)
   console.log('  ✅ Admin:', admin.email)
 
-  const ownerPassword = process.env.SEED_OWNER_PASSWORD ?? 'Owner@123!'
   const ownerHash = await bcrypt.hash(ownerPassword, 12)
   const owner = await upsertUser('owner@ezyhotels.com', '9000000003', 'Demo Owner', GlobalRole.USER, ownerHash)
   console.log('  ✅ Demo owner:', owner.email)
 
-  const supportPassword = process.env.SEED_SUPPORT_PASSWORD ?? 'Support@123!'
   const supportHash = await bcrypt.hash(supportPassword, 12)
   const support = await upsertUser('support@ezyhotels.com', '9000000004', 'Support Agent', GlobalRole.SUPPORT, supportHash)
   console.log('  ✅ Support agent:', support.email)
@@ -93,10 +89,11 @@ async function main() {
   console.log('  ✅ Platform settings (commission 12%, TDS 1%)')
 
   console.log('\n🎉 Seed complete!')
-  console.log('\nCredentials (passwords come from SEED_ADMIN_PASSWORD / SEED_OWNER_PASSWORD, or the dev defaults):')
+  console.log('\nAccounts (passwords are the ones you set in SEED_ADMIN_PASSWORD / SEED_OWNER_PASSWORD / SEED_SUPPORT_PASSWORD):')
   console.log('  Super Admin  superadmin@ezyhotels.com')
   console.log('  Admin        admin@ezyhotels.com')
   console.log('  Owner        owner@ezyhotels.com')
+  console.log('  Support      support@ezyhotels.com')
 }
 
 main()
