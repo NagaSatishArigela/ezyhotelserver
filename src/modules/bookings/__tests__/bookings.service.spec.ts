@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import {
   Booking,
   BookingPolicy,
@@ -160,7 +160,14 @@ describe(BookingsService.name, () => {
   const prisma = {
     platformSettings: { upsert: jest.fn() },
     booking: { findMany: jest.fn() },
+    userPropertyRole: { findFirst: jest.fn() },
   };
+  // Legacy check-in/out callers (M11: the desk checks guests in, not the guest).
+  const OWNER_DESK = { id: 'owner-1', globalRole: GlobalRole.USER };
+  const MANAGER_DESK = { id: 'manager-1', globalRole: GlobalRole.USER };
+  const ADMIN = { id: 'admin-1', globalRole: GlobalRole.ADMIN };
+  const GUEST = { id: 'guest-1', globalRole: GlobalRole.USER };
+  const STRANGER = { id: 'other-user', globalRole: GlobalRole.USER };
 
   let service: BookingsService;
 
@@ -168,6 +175,9 @@ describe(BookingsService.name, () => {
     jest.clearAllMocks();
     prisma.platformSettings.upsert.mockResolvedValue(settings);
     prisma.booking.findMany.mockResolvedValue([]);
+    prisma.userPropertyRole.findFirst.mockImplementation(({ where }: { where: { userId: string } }) =>
+      Promise.resolve(where.userId === MANAGER_DESK.id ? { id: 'role-1' } : null),
+    );
     const pricing = new PricingService(prisma as never);
     service = new BookingsService(
       repo as unknown as BookingsRepository,
@@ -588,40 +598,57 @@ describe(BookingsService.name, () => {
 
     it('throws NotFoundException if the booking does not exist', async () => {
       repo.findById.mockResolvedValue(null);
-      await expect(service.checkIn('booking-1', { qrCode: 'x' }, 'guest-1')).rejects.toThrow(NotFoundException);
+      await expect(service.checkIn('booking-1', { qrCode: 'x' }, OWNER_DESK)).rejects.toThrow(NotFoundException);
     });
 
-    it('throws NotFoundException if the caller is not the booking guest', async () => {
+    it('throws NotFoundException if the caller has no role on the property and is not the guest', async () => {
       repo.findById.mockResolvedValue(confirmedBooking);
-      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, 'other-user')).rejects.toThrow(NotFoundException);
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, STRANGER)).rejects.toThrow(NotFoundException);
+    });
+
+    it('refuses guest self check-in with 403: check-in happens at the hotel desk', async () => {
+      repo.findById.mockResolvedValue(confirmedBooking);
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, GUEST)).rejects.toThrow(ForbiddenException);
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, GUEST)).rejects.toThrow(/hotel desk/);
+      expect(repo.updateIfStatus).not.toHaveBeenCalled();
+    });
+
+    it('lets a property manager or an admin check in (QR rules still apply)', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-06-11T14:50:00.000Z'));
+      repo.findById.mockResolvedValue(confirmedBooking);
+      repo.updateIfStatus.mockResolvedValue(buildBooking({ status: BookingStatus.checked_in, qrCode: null }));
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, MANAGER_DESK)).resolves.toMatchObject({ status: BookingStatus.checked_in });
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, ADMIN)).resolves.toMatchObject({ status: BookingStatus.checked_in });
+      await expect(service.checkIn('booking-1', { qrCode: 'wrong' }, MANAGER_DESK)).rejects.toThrow(ConflictException);
+      jest.useRealTimers();
     });
 
     it('throws ConflictException if the booking is not confirmed', async () => {
       repo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.pending_payment }));
-      await expect(service.checkIn('booking-1', { qrCode: 'x' }, 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkIn('booking-1', { qrCode: 'x' }, OWNER_DESK)).rejects.toThrow(ConflictException);
     });
 
     it('throws ConflictException if the QR code was already consumed', async () => {
       repo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.confirmed, qrCode: null }));
-      await expect(service.checkIn('booking-1', { qrCode: 'x' }, 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkIn('booking-1', { qrCode: 'x' }, OWNER_DESK)).rejects.toThrow(ConflictException);
     });
 
     it('throws ConflictException if the QR code does not match', async () => {
       repo.findById.mockResolvedValue(confirmedBooking);
-      await expect(service.checkIn('booking-1', { qrCode: 'wrong' }, 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkIn('booking-1', { qrCode: 'wrong' }, OWNER_DESK)).rejects.toThrow(ConflictException);
     });
 
     it('throws ConflictException if check-in is attempted before the early window', async () => {
       jest.useFakeTimers().setSystemTime(new Date('2026-06-11T14:30:00.000Z')); // 30 min early (window is 15)
       repo.findById.mockResolvedValue(confirmedBooking);
-      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, OWNER_DESK)).rejects.toThrow(ConflictException);
       jest.useRealTimers();
     });
 
     it('throws ConflictException if the no-show grace period has elapsed', async () => {
       jest.useFakeTimers().setSystemTime(new Date('2026-06-11T15:31:00.000Z')); // 31 min late (grace is 30)
       repo.findById.mockResolvedValue(confirmedBooking);
-      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, OWNER_DESK)).rejects.toThrow(ConflictException);
       jest.useRealTimers();
     });
 
@@ -632,11 +659,12 @@ describe(BookingsService.name, () => {
       const updated = buildBooking({ status: BookingStatus.checked_in, checkedInAt: checkInTime, qrCode: null });
       repo.updateIfStatus.mockResolvedValue(updated);
 
-      const result = await service.checkIn('booking-1', { qrCode: 'valid-token' }, 'guest-1');
+      const result = await service.checkIn('booking-1', { qrCode: 'valid-token' }, OWNER_DESK);
 
       expect(repo.updateIfStatus).toHaveBeenCalledWith('booking-1', [BookingStatus.confirmed], {
         status: BookingStatus.checked_in,
         checkedInAt: checkInTime,
+        checkedInByUserId: OWNER_DESK.id,
         qrCode: null,
       });
       expect(events.emit).toHaveBeenCalledWith(
@@ -653,7 +681,7 @@ describe(BookingsService.name, () => {
       repo.findById.mockResolvedValue(confirmedBooking);
       repo.updateIfStatus.mockResolvedValue(null);
 
-      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, OWNER_DESK)).rejects.toThrow(ConflictException);
       jest.useRealTimers();
     });
   });
@@ -661,28 +689,36 @@ describe(BookingsService.name, () => {
   describe('checkOut', () => {
     it('throws NotFoundException if the booking does not exist', async () => {
       repo.findById.mockResolvedValue(null);
-      await expect(service.checkOut('booking-1', 'guest-1')).rejects.toThrow(NotFoundException);
+      await expect(service.checkOut('booking-1', OWNER_DESK)).rejects.toThrow(NotFoundException);
     });
 
-    it('throws NotFoundException if the caller is not the booking guest', async () => {
+    it('throws NotFoundException if the caller has no role on the property and is not the guest', async () => {
       repo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.checked_in }));
-      await expect(service.checkOut('booking-1', 'other-user')).rejects.toThrow(NotFoundException);
+      await expect(service.checkOut('booking-1', STRANGER)).rejects.toThrow(NotFoundException);
+    });
+
+    it('refuses guest self check-out with 403', async () => {
+      repo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.checked_in }));
+      await expect(service.checkOut('booking-1', GUEST)).rejects.toThrow(ForbiddenException);
+      expect(repo.updateIfStatus).not.toHaveBeenCalled();
     });
 
     it('throws ConflictException if the booking was never checked in', async () => {
       repo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.confirmed }));
-      await expect(service.checkOut('booking-1', 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkOut('booking-1', OWNER_DESK)).rejects.toThrow(ConflictException);
     });
 
     it('marks a checked-in booking completed and emits booking.checked_out', async () => {
       repo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.checked_in }));
       repo.updateIfStatus.mockResolvedValue(buildBooking({ status: BookingStatus.completed }));
 
-      const result = await service.checkOut('booking-1', 'guest-1');
+      const result = await service.checkOut('booking-1', OWNER_DESK);
 
       expect(repo.updateIfStatus).toHaveBeenCalledWith('booking-1', [BookingStatus.checked_in], {
         status: BookingStatus.completed,
         checkedOutAt: expect.any(Date),
+        checkedOutByUserId: OWNER_DESK.id,
+        blockedUntil: expect.any(Date),
       });
       expect(events.emit).toHaveBeenCalledWith(
         DOMAIN_EVENTS.BOOKING_CHECKED_OUT,
@@ -695,7 +731,7 @@ describe(BookingsService.name, () => {
       repo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.checked_in }));
       repo.updateIfStatus.mockResolvedValue(null);
 
-      await expect(service.checkOut('booking-1', 'guest-1')).rejects.toThrow(ConflictException);
+      await expect(service.checkOut('booking-1', OWNER_DESK)).rejects.toThrow(ConflictException);
     });
   });
 
@@ -989,14 +1025,14 @@ describe(BookingsService.name, () => {
       repo.findById.mockResolvedValue(
         buildBooking({ status: BookingStatus.confirmed, qrCode: 'valid-token', durationHours: 2 }),
       );
-      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, 'guest-1')).rejects.toThrow(
+      await expect(service.checkIn('booking-1', { qrCode: 'valid-token' }, OWNER_DESK)).rejects.toThrow(
         ConflictException,
       );
     });
 
     it('does not let a walk-in booking (no guest account) be checked in by a guest', async () => {
       repo.findById.mockResolvedValue(buildBooking({ guestId: null, status: BookingStatus.confirmed }));
-      await expect(service.checkIn('booking-1', { qrCode: 'x' }, 'guest-1')).rejects.toThrow(NotFoundException);
+      await expect(service.checkIn('booking-1', { qrCode: 'x' }, GUEST)).rejects.toThrow(NotFoundException);
       await expect(service.cancel('booking-1', 'guest-1', {})).rejects.toThrow(NotFoundException);
     });
   });

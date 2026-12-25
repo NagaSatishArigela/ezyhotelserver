@@ -65,20 +65,22 @@ export class BookingsController {
     return this.payments.verifyAndCapture(id, user.id, dto);
   }
 
-  @ApiOperation({ summary: 'Check in using the booking QR code' })
+  @ApiOperation({
+    summary: 'Check in using the booking QR code (property owner/manager/staff or admin; guests get 403 — check-in happens at the desk)',
+  })
   @Post(':id/check-in')
   checkIn(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: JwtPayload,
     @Body() dto: CheckInDto,
   ) {
-    return this.bookings.checkIn(id, dto, user.id);
+    return this.bookings.checkIn(id, dto, user);
   }
 
-  @ApiOperation({ summary: 'Manually check out a booking' })
+  @ApiOperation({ summary: 'Check out a booking (property owner/manager/staff or admin; guests get 403)' })
   @Post(':id/check-out')
   checkOut(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload) {
-    return this.bookings.checkOut(id, user.id);
+    return this.bookings.checkOut(id, user);
   }
 
   @ApiOperation({ summary: 'Cancel a confirmed booking' })

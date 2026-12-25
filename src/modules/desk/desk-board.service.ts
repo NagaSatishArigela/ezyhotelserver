@@ -18,7 +18,7 @@ import {
 import { istDateString, istDayBounds } from '../../common/time/ist';
 import { PrismaService } from '../database/prisma.service';
 import { ACTIVE_STATUSES, CAPACITY_STATUSES, blockedIntervals } from '../bookings/bookings.repository';
-import { Interval, peakConcurrent, sellableRooms } from '../bookings/capacity';
+import { Interval, occupiedUntil, peakConcurrent, sellableRooms } from '../bookings/capacity';
 import { PricingError, Quote } from '../bookings/pricing/pricing';
 import { PricingService } from '../bookings/pricing/pricing.service';
 import {
@@ -145,8 +145,14 @@ export class DeskBoardService {
       }),
       this.prisma.shiftHandover.findFirst({ where: { propertyId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.booking.findMany({
-        where: { propertyId, status: { in: CAPACITY_STATUSES }, checkInAt: { lte: now }, blockedUntil: { gt: now } },
-        select: { roomTypeId: true, checkInAt: true, blockedUntil: true },
+        where: {
+          propertyId,
+          status: { in: CAPACITY_STATUSES },
+          checkInAt: { lte: now },
+          // Overdue in-house guests are still in their rooms.
+          OR: [{ blockedUntil: { gt: now } }, { status: BookingStatus.checked_in }],
+        },
+        select: { roomTypeId: true, checkInAt: true, checkOutAt: true, blockedUntil: true, status: true },
       }),
     ]);
 
@@ -183,7 +189,7 @@ export class DeskBoardService {
     const inUseByType = new Map<string, Interval[]>();
     for (const o of occupying) {
       const list = inUseByType.get(o.roomTypeId) ?? [];
-      list.push({ start: o.checkInAt, end: o.blockedUntil });
+      list.push({ start: o.checkInAt, end: occupiedUntil(o, now) });
       inUseByType.set(o.roomTypeId, list);
     }
     const freeNow = roomTypes.map((rt) => {

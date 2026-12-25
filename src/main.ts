@@ -1,4 +1,3 @@
-import { join } from 'path';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
@@ -9,6 +8,7 @@ import { AppModule } from './app.module';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { CacheControlInterceptor } from './common/interceptors/cache-control.interceptor';
+import { servePublicPhotos } from './common/http/public-photos';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -52,21 +52,7 @@ async function bootstrap(): Promise<void> {
     },
     credentials: true,
   });
-  // Serve ONLY property photos statically (public listing images). Marked
-  // Cross-Origin-Resource-Policy: cross-origin so the portal (3000) and
-  // storefront (3001) can load them across origins despite helmet's default
-  // same-site CORP. KYC documents under uploads/documents are NEVER served
-  // statically: they go through the authenticated
-  // GET /uploads/documents/:propertyId/:file route (UploadsController).
-  app.useStaticAssets(join(process.cwd(), 'uploads', 'photos'), {
-    prefix: '/uploads/photos/',
-    index: false,
-    dotfiles: 'deny',
-    setHeaders: (res) => {
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-    },
-  });
+  servePublicPhotos(app);
 
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new RequestLoggingInterceptor(), new CacheControlInterceptor());

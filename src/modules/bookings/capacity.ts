@@ -15,6 +15,22 @@ export interface Interval {
   end: Date; // exclusive (booking.blockedUntil)
 }
 
+/**
+ * When a stay stops occupying its room for capacity purposes. Normally
+ * `blockedUntil` (check-out + cleaning buffer). A guest who is still checked
+ * in past check-out (overdue: the desk offers extra hours, never auto-charges)
+ * is physically in the room, so the room stays taken until at least `now` plus
+ * the stay's cleaning buffer — otherwise the app could sell it to someone else.
+ */
+export function occupiedUntil(
+  b: { status: string; checkOutAt: Date; blockedUntil: Date },
+  now: Date,
+): Date {
+  if (b.status !== 'checked_in') return b.blockedUntil;
+  const bufferMs = Math.max(0, b.blockedUntil.getTime() - b.checkOutAt.getTime());
+  return new Date(Math.max(b.blockedUntil.getTime(), now.getTime() + bufferMs));
+}
+
 /** Peak number of intervals in use at any instant inside [winStart, winEnd). */
 export function peakConcurrent(intervals: Interval[], winStart: Date, winEnd: Date): number {
   const ws = winStart.getTime();

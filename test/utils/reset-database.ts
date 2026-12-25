@@ -11,7 +11,7 @@ export async function resetDatabase(prisma: PrismaClient): Promise<void> {
   const tables = await prisma.$queryRaw<Array<{ schemaname: string; tablename: string }>>`
     SELECT schemaname, tablename
     FROM pg_tables
-    WHERE schemaname IN ('auth', 'properties', 'bookings', 'finance', 'notifications', 'reviews', 'compliance')
+    WHERE schemaname IN ('auth', 'properties', 'bookings', 'finance', 'notifications', 'reviews', 'compliance', 'wallet', 'payouts', 'support')
       AND tablename != '_prisma_migrations'
   `;
 

@@ -31,6 +31,7 @@ All responses keep the existing envelope from the global interceptor/filter.
 
 ## App booking changes (`POST /bookings`)
 - `durationHours` 1–168, `bookingType` optional and derived (< 24 h hourly, else fullday). Old clients sending `fullday` with no hours get 24.
+- Guest self check-in/out is removed (QA, Dec 25): `POST /bookings/:id/check-in` and `/check-out` accept only the property's OWNER/MANAGER/STAFF or an admin; the booking's guest gets 403 "Check-in happens at the hotel desk. Show your booking QR code at the front desk." **Guest app:** drop the self check-in/out buttons and show the QR for the desk to scan. The portal uses the desk routes below (they also record the room number and guest ID).
 - New guest extension: `POST /bookings/:id/extend/quote {hours}` → ExtensionQuote + `available`; `POST /bookings/:id/extend/order {hours}` → gateway order; `POST /bookings/:id/extend/verify {orderId, paymentId, signature}` → applies the extension, posts ledger.
 
 ## Me and team
@@ -51,7 +52,7 @@ All responses keep the existing envelope from the global interceptor/filter.
 | Room prices, counts, pause | ✓ | — |
 | Reviews reply, disputes respond | ✓ | ✓ |
 | Dashboard | ✓ | ✓ (revenue fields null unless `managersSeeRevenue`) |
-| Analytics, payouts, team, settings, onboarding | ✓ | — |
+| Analytics, payouts (`GET /owner/payouts` is 403 for an account that owns no property), team, settings, onboarding | ✓ | — |
 
 ## Owner / desk endpoints (prefix `/owner/properties/:propertyId`)
 - `GET settings` / `PATCH settings` {O}: existing fields + `cleaningBufferMinutes (15|30|45|60)`, `checkinFrom`, `checkinTo` (HH:MM), `nightDesk`, `requireGuestId`, `managersSeeRevenue`, `couplesWelcome`, `localIdAccepted`, `minGuestAge (18–25)`, `dailyReportEmail`, `whatsappAlerts`, `minBookingHours (1|2|3)`.
@@ -80,6 +81,9 @@ All responses keep the existing envelope from the global interceptor/filter.
 - `POST /uploads/presign` (JWT, property OWNER or the draft's owner) `{ propertyId, kind: photo|document, fileName, contentType, size }` → `{ uploadUrl, url, key }`. Photos: jpeg/png/webp ≤ 5 MB. Documents: pdf/jpeg/png ≤ 10 MB.
 - `PUT /uploads/put/:token` (signed, 10-min HMAC token binding key + content type + max size) raw body.
 - Photos are public at `/uploads/photos/...`. Documents are NEVER served statically: `GET /uploads/documents/:propertyId/:file` needs JWT + property OWNER/MANAGER of that property or ADMIN/SUPER_ADMIN. The portal fetches them with the bearer token.
+
+## Rate limits
+- `default` (200/min per IP per route) applies everywhere. `strict` (10/min) and `upload` (20/h) apply ONLY on routes that declare them with `@Throttle` (TestAwareThrottlerGuard), so desk staff sharing one hotel IP are not limited to 10 writes a minute.
 
 ## Payments
 - Production refuses to boot when `PAYMENT_PROVIDER` is unset or `sandbox`; `/payment/simulate` is 404 in production.

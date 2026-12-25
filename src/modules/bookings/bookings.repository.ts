@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Booking, BookingExtension, BookingStatus, Prisma, Property, RoomType } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
-import { Interval, peakConcurrent } from './capacity';
+import { Interval, occupiedUntil, peakConcurrent } from './capacity';
 
 const ACTIVE_STATUSES: BookingStatus[] = [
   BookingStatus.pending_payment,
@@ -84,17 +84,21 @@ export async function blockedIntervals(
   winEnd: Date,
   excludeBookingId?: string,
 ): Promise<Interval[]> {
+  const now = new Date();
   const rows = await tx.booking.findMany({
     where: {
       roomTypeId,
       status: { in: CAPACITY_STATUSES },
       checkInAt: { lt: winEnd },
-      blockedUntil: { gt: winStart },
+      // In-house guests past their blockedUntil (overdue) still hold the room.
+      OR: [{ blockedUntil: { gt: winStart } }, { status: BookingStatus.checked_in }],
       ...(excludeBookingId ? { id: { not: excludeBookingId } } : {}),
     },
-    select: { checkInAt: true, blockedUntil: true },
+    select: { checkInAt: true, checkOutAt: true, blockedUntil: true, status: true },
   });
-  return rows.map((r) => ({ start: r.checkInAt, end: r.blockedUntil }));
+  return rows
+    .map((r) => ({ start: r.checkInAt, end: occupiedUntil(r, now) }))
+    .filter((iv) => iv.end.getTime() > winStart.getTime());
 }
 
 /**

@@ -30,6 +30,18 @@ export interface OwnerItemRow {
   released_at: Date | null;
 }
 
+/**
+ * jsonb_to_recordset matches JSON keys to the column list by name, so the
+ * rows must use the snake_case names declared in the AS b(...) clause. The
+ * camelCase objects used in TypeScript produced all-NULL rows (NOT NULL
+ * violation → payout generation failed with a 500).
+ */
+export function linkRowsJson(bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[]): string {
+  return JSON.stringify(
+    bookings.map((b) => ({ booking_id: b.bookingId, owner_gross_paise: b.ownerGrossPaise, tds_paise: b.tdsPaise })),
+  );
+}
+
 @Injectable()
 export class PayoutsRepository {
   constructor(private readonly prisma: PrismaService) {}
@@ -204,7 +216,7 @@ export class PayoutsRepository {
         await tx.$executeRaw`
           INSERT INTO payouts.payout_booking_links (id, payout_item_id, booking_id, owner_gross_paise, tds_paise)
           SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise
-          FROM jsonb_to_recordset(${JSON.stringify(item.bookings)}::jsonb)
+          FROM jsonb_to_recordset(${linkRowsJson(item.bookings)}::jsonb)
             AS b(booking_id text, owner_gross_paise int, tds_paise int)
           ON CONFLICT (booking_id) DO NOTHING
         `;
@@ -254,7 +266,7 @@ export class PayoutsRepository {
         await tx.$executeRaw`
           INSERT INTO payouts.payout_booking_links (id, payout_item_id, booking_id, owner_gross_paise, tds_paise)
           SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise
-          FROM jsonb_to_recordset(${JSON.stringify(item.bookings)}::jsonb)
+          FROM jsonb_to_recordset(${linkRowsJson(item.bookings)}::jsonb)
             AS b(booking_id text, owner_gross_paise int, tds_paise int)
           ON CONFLICT (booking_id) DO NOTHING
         `;

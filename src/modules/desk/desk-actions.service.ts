@@ -880,7 +880,11 @@ export class DeskActionsService {
     const rt = await this.repo.roomTypeOrThrow(propertyId, roomId);
     if (paused && !rt.isPaused) {
       const active = await this.prisma.booking.count({
-        where: { roomTypeId: rt.id, status: { in: ACTIVE_STATUSES }, blockedUntil: { gt: new Date() } },
+        where: {
+          roomTypeId: rt.id,
+          status: { in: ACTIVE_STATUSES },
+          OR: [{ blockedUntil: { gt: new Date() } }, { status: BookingStatus.checked_in }],
+        },
       });
       const msg = pauseBlockedMessage(roomTypeName(rt.type), active);
       if (msg) throw new ConflictException(msg);

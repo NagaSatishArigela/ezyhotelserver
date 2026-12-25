@@ -67,6 +67,7 @@ describe('PaymentsService guest extension', () => {
     platformSettings: { upsert: jest.fn() },
     booking: { findMany: jest.fn() },
     payment: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
+    bookingExtension: { aggregate: jest.fn() },
   };
   const repo = {
     findById: jest.fn(),
@@ -85,6 +86,7 @@ describe('PaymentsService guest extension', () => {
     jest.clearAllMocks();
     prisma.platformSettings.upsert.mockResolvedValue(settings);
     prisma.booking.findMany.mockResolvedValue([]);
+    prisma.bookingExtension.aggregate.mockResolvedValue({ _sum: { amountPaise: null } });
     repo.findById.mockResolvedValue(buildBooking());
     repo.findProperty.mockResolvedValue({ id: 'prop-1', bookingPolicy: 'both', cleaningBufferMinutes: 30 });
     repo.findRoomType.mockResolvedValue({
@@ -125,7 +127,7 @@ describe('PaymentsService guest extension', () => {
           where: expect.objectContaining({
             roomTypeId: 'room-1',
             checkInAt: { lt: new Date('2026-06-13T20:30:00.000Z') },
-            blockedUntil: { gt: new Date('2026-06-13T18:00:00.000Z') },
+            OR: [{ blockedUntil: { gt: new Date('2026-06-13T18:00:00.000Z') } }, { status: 'checked_in' }],
             id: { not: 'booking-1' },
           }),
         }),
@@ -143,6 +145,18 @@ describe('PaymentsService guest extension', () => {
     it('refuses stays past the longest stay and bookings of other guests', async () => {
       await expect(service.quoteExtension('booking-1', 'guest-1', 166)).rejects.toThrow(BadRequestException);
       await expect(service.quoteExtension('booking-1', 'someone-else', 1)).rejects.toThrow(NotFoundException);
+    });
+
+    it('counts hours already paid at the hotel desk (desk money is not in baseAmountPaise)', async () => {
+      // 3 h app stay (₹2,400) extended at the desk by 2 h (₹1,600 held by the hotel).
+      repo.findById.mockResolvedValue(buildBooking({ durationHours: 5, checkOutAt: new Date('2026-06-13T20:00:00.000Z') }));
+      prisma.bookingExtension.aggregate.mockResolvedValue({ _sum: { amountPaise: 160000 } });
+      const q = await service.quoteExtension('booking-1', 'guest-1', 2);
+      // 7 h → capped at the ₹5,000 day price; ₹4,000 already paid → ₹1,000 more.
+      expect(q).toMatchObject({ newTotalHours: 7, amountPaise: 100000, capApplied: true });
+      expect(prisma.bookingExtension.aggregate).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { bookingId: 'booking-1', actor: 'desk' } }),
+      );
     });
 
     it('refuses bookings that are finished', async () => {

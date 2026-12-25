@@ -1,4 +1,4 @@
-import { type Interval, longestStayFrom, peakConcurrent, sellableRooms } from '../capacity';
+import { type Interval, longestStayFrom, occupiedUntil, peakConcurrent, sellableRooms } from '../capacity';
 
 const day = '2027-01-01';
 const at = (hhmm: string) => new Date(`${day}T${hhmm}:00.000Z`);
@@ -64,5 +64,23 @@ describe('longestStayFrom', () => {
 
   it('uses spare rooms', () => {
     expect(longestStayFrom(blockedAtNoon, 2, at('08:00'), 30, 10)).toBe(10);
+  });
+});
+
+describe('occupiedUntil', () => {
+  const stay = { checkOutAt: at('12:00'), blockedUntil: at('12:30') };
+
+  it('is blockedUntil for stays that are not in house', () => {
+    for (const status of ['confirmed', 'pending_payment', 'completed']) {
+      expect(occupiedUntil({ ...stay, status }, at('15:00'))).toEqual(at('12:30'));
+    }
+  });
+
+  it('is blockedUntil for an in-house guest before check-out', () => {
+    expect(occupiedUntil({ ...stay, status: 'checked_in' }, at('11:00'))).toEqual(at('12:30'));
+  });
+
+  it('keeps an overdue in-house guest occupying the room until now + their cleaning buffer', () => {
+    expect(occupiedUntil({ ...stay, status: 'checked_in' }, at('13:10'))).toEqual(at('13:40'));
   });
 });

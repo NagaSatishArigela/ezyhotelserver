@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -12,6 +13,7 @@ import {
   GlobalRole,
   Prisma,
   Property,
+  PropertyRole,
   PropertyStatus,
   RoomType,
 } from '@prisma/client';
@@ -56,6 +58,12 @@ const BOOKING_PAST_GRACE_MINUTES = 10;
 const BOOKING_HORIZON_DAYS = 90;
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
+
+export const DESK_CHECK_IN_MESSAGE = 'Check-in happens at the hotel desk. Show your booking QR code at the front desk.';
+export const DESK_CHECK_OUT_MESSAGE = 'Check-out happens at the hotel desk.';
+
+/** Caller of a desk action on the legacy guest routes. */
+export type DeskUser = { id: string; globalRole: GlobalRole };
 
 export const JUST_BOOKED_MESSAGE = 'This slot was just booked. Please choose another time.';
 
@@ -404,16 +412,15 @@ export class BookingsService {
     };
   }
 
-  async checkIn(bookingId: string, dto: CheckInDto, userId: string): Promise<Booking> {
-    // FLAG (Layer-C follow-up, not fixed here): check-in is gated on
-    // booking.guestId === userId, so the guest scans/enters the QR that was
-    // returned to them and self-marks the booking checked_in. Physical
-    // check-in moves to the desk (owner/manager) in M11; same concern in
-    // checkOut() below.
-    const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId == null || booking.guestId !== userId) {
-      throw new NotFoundException('Booking not found');
-    }
+  /**
+   * Legacy check-in by QR (POST /bookings/:id/check-in). M11: check-in happens
+   * at the hotel desk, so only the property's OWNER/MANAGER/STAFF or an admin
+   * may use it; the guest who holds the QR gets 403 (they show it at the desk).
+   * The portal uses POST /owner/properties/:pid/bookings/:id/check-in, which
+   * also records the room number and guest ID.
+   */
+  async checkIn(bookingId: string, dto: CheckInDto, user: DeskUser): Promise<Booking> {
+    const booking = await this.bookingForDeskAction(bookingId, user, DESK_CHECK_IN_MESSAGE);
     if (booking.status !== BookingStatus.confirmed) {
       throw new ConflictException('This booking cannot be checked in.');
     }
@@ -434,6 +441,7 @@ export class BookingsService {
     const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.confirmed], {
       status: BookingStatus.checked_in,
       checkedInAt: now,
+      checkedInByUserId: user.id,
       qrCode: null,
     });
     if (!updated) {
@@ -453,11 +461,9 @@ export class BookingsService {
     return updated;
   }
 
-  async checkOut(bookingId: string, userId: string): Promise<Booking> {
-    const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId == null || booking.guestId !== userId) {
-      throw new NotFoundException('Booking not found');
-    }
+  /** Legacy check-out (POST /bookings/:id/check-out): property staff or admin only, like checkIn. */
+  async checkOut(bookingId: string, user: DeskUser): Promise<Booking> {
+    const booking = await this.bookingForDeskAction(bookingId, user, DESK_CHECK_OUT_MESSAGE);
     if (booking.status !== BookingStatus.checked_in) {
       throw new ConflictException('This booking has not been checked in yet.');
     }
@@ -466,6 +472,9 @@ export class BookingsService {
     const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.checked_in], {
       status: BookingStatus.completed,
       checkedOutAt: now,
+      checkedOutByUserId: user.id,
+      // Keep the cleaning buffer from the actual check-out time (as the desk does).
+      blockedUntil: new Date(now.getTime() + Math.max(0, booking.blockedUntil.getTime() - booking.checkOutAt.getTime())),
     });
     if (!updated) {
       throw new ConflictException('This booking was just updated by another request. Please refresh and try again.');
@@ -668,6 +677,33 @@ export class BookingsService {
     } catch {
       throw new BadRequestException('Invalid date (use YYYY-MM-DD).');
     }
+  }
+
+  /**
+   * Load a booking for a desk action on the legacy guest routes. Admins and the
+   * property's OWNER/MANAGER/STAFF pass; the booking's own guest gets 403 with
+   * a plain message; anyone else gets 404 (never reveal other bookings).
+   */
+  private async bookingForDeskAction(bookingId: string, user: DeskUser, guestMessage: string): Promise<Booking> {
+    const booking = await this.repo.findById(bookingId);
+    if (!booking) throw new NotFoundException('Booking not found');
+    const isAdmin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
+    if (isAdmin || (await this.isPropertyStaff(user.id, booking))) return booking;
+    if (booking.guestId != null && booking.guestId === user.id) throw new ForbiddenException(guestMessage);
+    throw new NotFoundException('Booking not found');
+  }
+
+  private async isPropertyStaff(userId: string, booking: Booking): Promise<boolean> {
+    if (booking.ownerId === userId) return true;
+    const role = await this.prisma.userPropertyRole.findFirst({
+      where: {
+        userId,
+        propertyId: booking.propertyId,
+        role: { in: [PropertyRole.OWNER, PropertyRole.MANAGER, PropertyRole.STAFF] },
+      },
+      select: { id: true },
+    });
+    return role != null;
   }
 
   private async getOwnedByGuest(bookingId: string, guestId: string): Promise<Booking> {

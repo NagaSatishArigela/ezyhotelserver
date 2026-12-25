@@ -11,6 +11,7 @@ import {
   RoomType,
 } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { occupiedUntil } from '../bookings/capacity';
 
 export type PublicPropertySort = 'relevance' | 'price_asc' | 'price_desc' | 'newest';
 
@@ -151,12 +152,16 @@ export class PropertiesRepository {
           where: {
             roomTypeId: roomId,
             status: { in: ACTIVE_BOOKING_STATUSES as BookingStatus[] },
-            blockedUntil: { gt: now },
+            // Overdue in-house guests still occupy a room.
+            OR: [{ blockedUntil: { gt: now } }, { status: BookingStatus.checked_in }],
           },
-          select: { bookingRef: true, checkInAt: true, checkOutAt: true, blockedUntil: true },
+          select: { bookingRef: true, checkInAt: true, checkOutAt: true, blockedUntil: true, status: true },
           orderBy: { checkInAt: 'asc' },
         });
-        const verdict = guard(rows, newCount);
+        const verdict = guard(
+          rows.map(({ status, ...r }) => ({ ...r, blockedUntil: occupiedUntil({ ...r, status }, now) })),
+          newCount,
+        );
         if (verdict) return { kind: 'clash' as const, peak: verdict.peak, rows: verdict.clashes };
       }
       const updated = await tx.roomType.update({ where: { id: roomId }, data });

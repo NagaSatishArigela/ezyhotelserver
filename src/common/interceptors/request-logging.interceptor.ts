@@ -1,6 +1,7 @@
 import {
   CallHandler,
   ExecutionContext,
+  HttpException,
   Injectable,
   Logger,
   NestInterceptor,
@@ -45,7 +46,13 @@ export class RequestLoggingInterceptor implements NestInterceptor {
   ): void {
     const durationMs = Date.now() - startedAt;
     const userAgent = request.get('user-agent') ?? 'unknown';
-    const statusCode = response.statusCode;
+    // On an error the exception filter has not set the status yet (it still
+    // reads 200/201 here), so take it from the exception.
+    const statusCode = error
+      ? error instanceof HttpException
+        ? error.getStatus()
+        : 500
+      : response.statusCode;
     // Use request.path (no query params) to avoid logging sensitive filter values
     const payload = {
       requestId,
@@ -56,6 +63,15 @@ export class RequestLoggingInterceptor implements NestInterceptor {
       ip: request.ip,
       userAgent,
     };
+
+    if (error && statusCode < 500) {
+      // Client errors (validation, 401/403/404/409) are expected traffic.
+      this.logger.warn({
+        ...payload,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+      return;
+    }
 
     if (error) {
       this.logger.error({

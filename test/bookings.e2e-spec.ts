@@ -322,25 +322,43 @@ describe('Bookings (e2e)', () => {
       // Rounded check-in may be up to 30 min away; bring it inside the 15-min early window.
       await prisma.booking.update({ where: { id: booking.id }, data: { checkInAt: new Date() } });
 
-      // Check-in with the wrong QR code fails
-      await request(app.getHttpServer())
-        .post(`/bookings/${booking.id}/check-in`)
-        .set('Authorization', `Bearer ${token}`)
-        .send({ qrCode: 'wrong-code' })
-        .expect(409);
-
-      // Check-in with the correct QR code succeeds
-      const checkInRes = await request(app.getHttpServer())
+      // M11: check-in happens at the hotel desk. The guest can't mark
+      // themselves checked in (or out) with their own QR.
+      const selfCheckIn = await request(app.getHttpServer())
         .post(`/bookings/${booking.id}/check-in`)
         .set('Authorization', `Bearer ${token}`)
         .send({ qrCode: payRes.body.qrCode })
+        .expect(403);
+      expect(selfCheckIn.body.error.message).toMatch(/hotel desk/);
+
+      const ownerToken = await tokenFor(owner);
+
+      // Check-in by the property with the wrong QR code fails
+      await request(app.getHttpServer())
+        .post(`/bookings/${booking.id}/check-in`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ qrCode: 'wrong-code' })
+        .expect(409);
+
+      // Check-in by the property with the guest's QR code succeeds
+      const checkInRes = await request(app.getHttpServer())
+        .post(`/bookings/${booking.id}/check-in`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ qrCode: payRes.body.qrCode })
         .expect(201);
       expect(checkInRes.body.status).toBe(BookingStatus.checked_in);
+      expect(checkInRes.body.checkedInByUserId).toBe(owner.id);
 
-      // Check-out
-      const checkOutRes = await request(app.getHttpServer())
+      // The guest can't check themselves out either
+      await request(app.getHttpServer())
         .post(`/bookings/${booking.id}/check-out`)
         .set('Authorization', `Bearer ${token}`)
+        .expect(403);
+
+      // Check-out by the property
+      const checkOutRes = await request(app.getHttpServer())
+        .post(`/bookings/${booking.id}/check-out`)
+        .set('Authorization', `Bearer ${ownerToken}`)
         .expect(201);
       expect(checkOutRes.body.status).toBe(BookingStatus.completed);
 
@@ -652,9 +670,10 @@ describe('Bookings (e2e)', () => {
       const payRes = await payAndConfirm(createRes.body.id, token);
       await prisma.booking.update({ where: { id: createRes.body.id }, data: { checkInAt: new Date() } });
 
+      // M11: the property (not the guest) checks the guest in.
       await request(app.getHttpServer())
         .post(`/bookings/${createRes.body.id}/check-in`)
-        .set('Authorization', `Bearer ${token}`)
+        .set('Authorization', `Bearer ${await tokenFor(owner)}`)
         .send({ qrCode: payRes.body.qrCode })
         .expect(201);
 

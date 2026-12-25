@@ -3,6 +3,7 @@ import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { TestAwareThrottlerGuard } from './common/guards/test-aware-throttler.guard';
+import { APP_THROTTLERS } from './common/guards/throttlers';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { APP_GUARD } from '@nestjs/core';
 import { AuthModule } from './modules/auth/auth.module';
@@ -49,17 +50,9 @@ import { DeskModule } from './modules/desk/desk.module';
       maxListeners: 50,
       verboseMemoryLeak: true,
     }),
-    // Tiered rate limits (E17): default=100/min for most endpoints; sensitive
-    // and expensive endpoints override per-route with @Throttle().
-    // Naming convention:
-    //  default  — read-heavy public endpoints (search, list)
-    //  strict   — state-mutating or security-sensitive endpoints (auth, write)
-    //  upload   — file/document upload endpoints (expensive I/O)
-    ThrottlerModule.forRoot([
-      { name: 'default', ttl: 60_000,    limit: 200 }, // search/list — raised to 200
-      { name: 'strict',  ttl: 60_000,    limit: 10  }, // write/auth — controller-level override
-      { name: 'upload',  ttl: 3_600_000, limit: 20  }, // file upload — per hour
-    ]),
+    // Tiered rate limits (E17): `default` everywhere; `strict` and `upload`
+    // only where a route declares them with @Throttle (see APP_THROTTLERS).
+    ThrottlerModule.forRoot(APP_THROTTLERS),
     EventsModule,
     CryptoModule,
     DatabaseModule,
