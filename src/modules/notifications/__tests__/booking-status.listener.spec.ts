@@ -258,6 +258,18 @@ describe(BookingStatusListener.name, () => {
     });
   });
 
+  describe('times in owner notifications are IST', () => {
+    it('confirmed and extended texts say the IST time, not the server time zone', async () => {
+      listener.onModuleInit();
+      const confirmed = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_CONFIRMED)?.[1];
+      await confirmed({ bookingId: 'b', bookingRef: 'R1', hotelId: 'p', ownerId: 'o', roomId: 'r', guestUserId: null, bookingType: 'hourly', checkIn: '2026-12-25T14:00:00.000Z', checkOut: '2026-12-25T17:00:00.000Z', amountPaise: 1 });
+      expect(repo.create.mock.calls.at(-1)[0].body).toMatch(/25 Dec 2026, 7:30\s?pm IST/i);
+      const extended = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_EXTENDED)?.[1];
+      await extended({ bookingId: 'b', bookingRef: 'R1', hotelId: 'p', ownerId: 'o', guestUserId: null, newCheckOutAt: '2026-12-25T20:00:00.000Z', extensionAmountPaise: 1 });
+      expect(repo.create.mock.calls.at(-1)[0].body).toMatch(/26 Dec 2026, 1:30\s?am IST/i);
+    });
+  });
+
   describe('booking.refunded from a cancellation (H2)', () => {
     it('always tells the owner who refunded; no second email to the guest', async () => {
       listener.onModuleInit();

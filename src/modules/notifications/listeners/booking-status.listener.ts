@@ -10,6 +10,7 @@ import {
   DOMAIN_EVENTS,
 } from '../../../common/events/domain-events';
 import { TypedEventEmitter } from '../../../common/events/typed-event-emitter.service';
+import { istDateTimeLabel } from '../../../common/time/ist';
 import { NotificationsRepository } from '../notifications.repository';
 
 const OWNER_BOOKINGS_URL = '/owner/dashboard/bookings';
@@ -51,7 +52,7 @@ export class BookingStatusListener implements OnModuleInit {
       propertyId: payload.hotelId,
       type: NotificationType.booking_update,
       title: 'New booking confirmed',
-      body: `Booking ${payload.bookingRef} has been confirmed for ${new Date(payload.checkIn).toLocaleString('en-IN')}.`,
+      body: `Booking ${payload.bookingRef} has been confirmed for ${istDateTimeLabel(payload.checkIn)}.`,
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
@@ -154,7 +155,7 @@ export class BookingStatusListener implements OnModuleInit {
       propertyId: payload.hotelId,
       type: NotificationType.booking_update,
       title: 'Booking extended',
-      body: `Booking ${payload.bookingRef} was extended to ${new Date(payload.newCheckOutAt).toLocaleString('en-IN')}.`,
+      body: `Booking ${payload.bookingRef} was extended to ${istDateTimeLabel(payload.newCheckOutAt)}.`,
       actionUrl: OWNER_BOOKINGS_URL,
     });
 

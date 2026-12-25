@@ -64,3 +64,18 @@ export function istTimeLabel(at: Date): string {
   const mm = String(minutes % 60).padStart(2, '0');
   return `${h % 12 || 12}:${mm} ${h < 12 ? 'AM' : 'PM'}`;
 }
+
+const IST_DATE_TIME = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+});
+
+/** Date and time in IST for messages, e.g. "25 Dec 2026, 7:30 pm IST" (server time zone never matters). */
+export function istDateTimeLabel(at: Date | string): string {
+  return `${IST_DATE_TIME.format(new Date(at))} IST`;
+}

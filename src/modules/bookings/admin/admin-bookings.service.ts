@@ -11,6 +11,7 @@ import {
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../../common/events/domain-events';
 import { TypedEventEmitter } from '../../../common/events/typed-event-emitter.service';
+import { istDateTimeLabel } from '../../../common/time/ist';
 import {
   BUSY_TRY_AGAIN_MESSAGE,
   BookingConflictError,
@@ -723,7 +724,7 @@ export class AdminBookingsService {
       case BookingAdminActionType.extend: {
         const newCheckOutAt = metadata.newCheckOutAt as string | undefined;
         return newCheckOutAt
-          ? `Extended to ${new Date(newCheckOutAt).toLocaleString('en-IN')}`
+          ? `Extended to ${istDateTimeLabel(newCheckOutAt)}`
           : 'Extended';
       }
       case BookingAdminActionType.flag:

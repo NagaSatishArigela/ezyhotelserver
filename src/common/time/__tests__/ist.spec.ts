@@ -3,6 +3,7 @@ import {
   isValidHhMm,
   isWithinIstWindow,
   istDateString,
+  istDateTimeLabel,
   istDayBounds,
   istMinutesOfDay,
   istTimeLabel,
@@ -62,5 +63,13 @@ describe('IST helpers (+05:30)', () => {
     expect(istTimeLabel(new Date('2026-12-25T14:00:00.000Z'))).toBe('7:30 PM');
     expect(istTimeLabel(new Date('2026-12-24T18:30:00.000Z'))).toBe('12:00 AM');
     expect(istTimeLabel(new Date('2026-12-25T06:30:00.000Z'))).toBe('12:00 PM');
+  });
+});
+
+describe('istDateTimeLabel', () => {
+  it('formats in Asia/Kolkata whatever the server time zone', () => {
+    // 14:00 UTC = 19:30 IST
+    expect(istDateTimeLabel(new Date('2026-12-25T14:00:00.000Z'))).toMatch(/25 Dec 2026, 7:30\s?pm IST/i);
+    expect(istDateTimeLabel('2026-12-25T20:00:00.000Z')).toMatch(/26 Dec 2026, 1:30\s?am IST/i);
   });
 });
