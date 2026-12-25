@@ -114,13 +114,14 @@ jobs:
           sed -i 's/^NODE_ENV=.*/NODE_ENV=test/' ci.env
           sed -i 's|^DATABASE_URL=.*|DATABASE_URL=postgresql://postgres:password@localhost:5433/ezyhotels_start_check|' ci.env
           sed -i 's|^REDIS_URL=.*|REDIS_URL=redis://localhost:6379|' ci.env
+          sed -i "s|^ENCRYPTION_KEY=.*|ENCRYPTION_KEY=$(openssl rand -hex 32)|" ci.env
           docker run -d --name api --network host --env-file ci.env ezyhotels-api:ci
           for i in $(seq 1 60); do
             if docker logs api 2>&1 | grep -q 'Nest application successfully started'; then break; fi
             if [ "$(docker inspect -f '{{.State.Running}}' api)" != "true" ]; then break; fi
             sleep 2
           done
-          docker logs api 2>&1 | tail -40
+          docker logs api 2>&1 | grep -vE 'RouterExplorer|RoutesResolver' | tail -40
           docker logs api 2>&1 | grep -q 'All migrations have been successfully applied'
           docker logs api 2>&1 | grep -q 'Nest application successfully started'
       - name: A restart finds nothing pending
