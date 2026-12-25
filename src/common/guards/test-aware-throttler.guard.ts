@@ -1,13 +1,8 @@
 import { ExecutionContext, Injectable } from '@nestjs/common';
-import {
-  ThrottlerGenerateKeyFunction,
-  ThrottlerGetTrackerFunction,
-  ThrottlerGuard,
-  ThrottlerOptions,
-} from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerRequest } from '@nestjs/throttler';
 
 /**
- * Metadata key @Throttle() writes per named throttler in @nestjs/throttler v5
+ * Metadata key @Throttle() writes per named throttler in @nestjs/throttler v6
  * (`THROTTLER:LIMIT` + name, see dist/throttler.constants.js — not exported
  * from the package index). The guard unit test decorates real handlers with
  * @Throttle, so a rename in the library fails that test.
@@ -20,7 +15,7 @@ export const ALWAYS_ON_THROTTLER = 'default';
 /**
  * App-wide throttler guard.
  *
- * 1. Opt-in named tiers. @nestjs/throttler v5 runs EVERY throttler registered
+ * 1. Opt-in named tiers. @nestjs/throttler (v5 and v6) runs EVERY throttler registered
  *    in ThrottlerModule.forRoot on EVERY route, using the module limit unless a
  *    route overrides it. That made `strict` (10/min) and `upload` (20/hour)
  *    apply everywhere: front-desk staff behind one hotel IP would be throttled
@@ -39,19 +34,12 @@ export class TestAwareThrottlerGuard extends ThrottlerGuard {
     return Promise.resolve(process.env.NODE_ENV === 'test');
   }
 
-  protected async handleRequest(
-    context: ExecutionContext,
-    limit: number,
-    ttl: number,
-    throttler: ThrottlerOptions,
-    getTracker: ThrottlerGetTrackerFunction,
-    generateKey: ThrottlerGenerateKeyFunction,
-  ): Promise<boolean> {
-    const name = throttler.name ?? ALWAYS_ON_THROTTLER;
-    if (name !== ALWAYS_ON_THROTTLER && !this.routeDeclares(context, name)) {
+  protected async handleRequest(request: ThrottlerRequest): Promise<boolean> {
+    const name = request.throttler.name ?? ALWAYS_ON_THROTTLER;
+    if (name !== ALWAYS_ON_THROTTLER && !this.routeDeclares(request.context, name)) {
       return true;
     }
-    return super.handleRequest(context, limit, ttl, throttler, getTracker, generateKey);
+    return super.handleRequest(request);
   }
 
   /** Did the handler or its controller opt in to this named throttler via @Throttle? */
