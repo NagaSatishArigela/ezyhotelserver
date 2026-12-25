@@ -84,6 +84,8 @@ function makeBooking(o: Record<string, unknown> = {}): any {
     isFlagged: false,
     flagType: null,
     flagNotes: null,
+    createdAt: new Date(now - HOUR),
+    updatedAt: new Date(now - HOUR),
     ...o,
   };
 }
@@ -106,7 +108,7 @@ function makePrisma(state: { booking: any; property: any; roomType: any; setting
         return { count: 1 };
       }),
       update: jest.fn(async (args: any) => ({ ...state.booking, ...args.data })),
-      create: jest.fn(async (args: any) => ({ id: 'bk-new', ...args.data })),
+      create: jest.fn(async (args: any) => ({ id: 'bk-new', createdAt: new Date(), updatedAt: new Date(), ...args.data })),
       count: jest.fn(async () => 0),
       aggregate: jest.fn(async () => ({ _sum: { totalAmountPaise: 0, refundAmountPaise: 0 } })),
     },
@@ -120,7 +122,10 @@ function makePrisma(state: { booking: any; property: any; roomType: any; setting
     },
     property: { findUnique: jest.fn(async (args: any) => (args.where.id === state.property.id ? state.property : null)) },
     user: { findUnique: jest.fn(async (args: any) => (args.where.id ? { name: 'Suresh M', phone: '9912144567' } : null)) },
-    userPropertyRole: { findFirst: jest.fn(async () => ({ role: PropertyRole.MANAGER })) },
+    userPropertyRole: {
+      findFirst: jest.fn(async () => ({ role: PropertyRole.MANAGER })),
+      findMany: jest.fn(async (args: any) => (args.where.userId === 'user-staff' ? [{ role: PropertyRole.STAFF }] : [{ role: PropertyRole.MANAGER }])),
+    },
     platformSettings: {
       upsert: jest.fn(async () => ({
         commissionPct: 15,
@@ -213,7 +218,7 @@ describe('DeskActionsService.checkIn', () => {
     expect(prisma.bookingActivity.create.mock.calls[0][0].data).toMatchObject({
       action: 'checked_in',
       actorName: 'Suresh M',
-      details: 'Checked in · room 104 · Aadhaar ••3310',
+      details: 'Checked in · room 104 · ID recorded: Aadhaar',
     });
     expect(out.qrCode).toBeUndefined();
     expect(out.guestIdLast4Encrypted).toBeUndefined();
@@ -292,7 +297,7 @@ describe('property scoping', () => {
     await expect(actions.checkIn(OTHER_PROP, BK, checkInDto(), manager)).rejects.toBeInstanceOf(NotFoundException);
     await expect(actions.cancel(OTHER_PROP, BK, 'Guest asked to cancel', manager)).rejects.toBeInstanceOf(NotFoundException);
     await expect(actions.addNote(OTHER_PROP, BK, { category: 'complaint', text: 'Noise at night' } as any, manager)).rejects.toBeInstanceOf(NotFoundException);
-    await expect(board.bookingDetail(OTHER_PROP, BK)).rejects.toThrow('Booking not found');
+    await expect(board.bookingDetail(OTHER_PROP, BK, manager)).rejects.toThrow('Booking not found');
     for (const call of prisma.booking.findFirst.mock.calls) {
       expect(call[0].where.propertyId).toBe(OTHER_PROP);
     }
@@ -372,6 +377,9 @@ describe('walk-ins', () => {
     ]);
     expect(balanced(legs)).toBe(true);
     expect(out.guestIdMasked).toBe('••1187');
+    const history = prisma.bookingActivity.create.mock.calls[0][0].data.details;
+    expect(history).toContain('ID recorded: Aadhaar');
+    expect(history).not.toMatch(/1187/);
     expect(prisma.anomaly.create).not.toHaveBeenCalled();
   });
 
@@ -502,6 +510,81 @@ describe('cancel', () => {
   });
 });
 
+describe('desk booking views (M2 revenue hiding, L8 field list, L11 flags)', () => {
+  const owner = { id: 'user-owner', globalRole: GlobalRole.USER };
+  const flagged = () =>
+    makeBooking({
+      isFlagged: true,
+      flagType: 'walk_in_after_app_booking',
+      flagNotes: 'Same phone booked in the app',
+      pricingSnapshot: { commissionPct: 15 },
+      createdByUserId: 'u1',
+      checkedInByUserId: 'u2',
+      guestIdLast4Encrypted: 'enc:3310',
+    });
+
+  it('a manager without managersSeeRevenue gets money fields null, no snapshot and no flag details', async () => {
+    const { board } = setup({ booking: flagged() });
+    const v: any = await board.bookingDetail(PROP, BK, manager);
+    expect(v).toMatchObject({
+      baseAmountPaise: null,
+      totalAmountPaise: null,
+      platformFeePaise: null,
+      refundAmountPaise: null,
+      gstAmountPaise: null,
+      isFlagged: false,
+      flagType: null,
+      flagNotes: null,
+      amountDuePaise: 0,
+      paymentMethod: 'online',
+      guestIdMasked: '••3310',
+    });
+    expect(v).not.toHaveProperty('pricingSnapshot');
+    expect(v.flags).toEqual({ isFlagged: false, flagType: null, flagNotes: null });
+    for (const k of ['qrCode', 'guestIdLast4Encrypted', 'guestId', 'ownerId', 'createdByUserId', 'checkedInByUserId', 'checkedOutByUserId', 'paymentRef']) {
+      expect(v).not.toHaveProperty(k);
+    }
+  });
+
+  it('the owner sees money, the snapshot and the misuse flag', async () => {
+    const { board } = setup({ booking: flagged() });
+    const v: any = await board.bookingDetail(PROP, BK, owner);
+    expect(v).toMatchObject({ totalAmountPaise: 126000, isFlagged: true, flagType: 'walk_in_after_app_booking' });
+    expect(v.pricingSnapshot).toEqual({ commissionPct: 15 });
+  });
+
+  it('managersSeeRevenue lets managers see money but still not misuse flags', async () => {
+    const { board } = setup({ booking: flagged(), property: makeProperty({ managersSeeRevenue: true }) });
+    const v: any = await board.bookingDetail(PROP, BK, manager);
+    expect(v.totalAmountPaise).toBe(126000);
+    expect(v.flagNotes).toBeNull();
+  });
+
+  it('shows admin extensions not collected yet as amountDuePaise and offers collect', async () => {
+    const { board, prisma } = setup({ booking: makeBooking({ status: 'checked_in' }) });
+    prisma.bookingExtension.findMany.mockResolvedValue([{ id: 'ext-a', bookingId: BK, amountPaise: 40000, gstPaise: 2000, platformFeePaise: 6000 }]);
+    const v: any = await board.bookingDetail(PROP, BK, manager);
+    expect(v.amountDuePaise).toBe(42000);
+    expect(v.allowedActions).toContain('collect');
+  });
+
+  it('desk today carries requireGuestId, minBookingHours and maxStayHours; flagged attention only for owners', async () => {
+    const { board, prisma } = setup();
+    prisma.booking.findMany.mockImplementation(async (args: any) => (args.where?.isFlagged ? [flagged()] : []));
+    const m: any = await board.today(PROP, manager);
+    expect(m).toMatchObject({ requireGuestId: true, minBookingHours: 3, maxStayHours: 168 });
+    expect(m.attention.find((a: any) => a.kind === 'flagged')).toBeUndefined();
+    const o: any = await board.today(PROP, owner);
+    expect(o.attention.find((a: any) => a.kind === 'flagged')).toMatchObject({ text: 'Same phone booked in the app' });
+  });
+
+  it('timeline room types carry outOfOrderReason', async () => {
+    const { board } = setup({ roomType: makeRoomType({ outOfOrderCount: 1, outOfOrderReason: 'AC repair' }) });
+    const t: any = await board.timeline(PROP, '2026-12-24');
+    expect(t.roomTypes[0]).toMatchObject({ outOfOrder: 1, outOfOrderReason: 'AC repair' });
+  });
+});
+
 describe('day close', () => {
   it('409 when the day is already closed', async () => {
     const { board, prisma } = setup();
@@ -534,7 +617,7 @@ describe('day close', () => {
 describe('scan', () => {
   it('a QR of another property gets a plain 409 without naming it', async () => {
     const { board } = setup({ booking: makeBooking({ propertyId: OTHER_PROP }) });
-    await expect(board.scan(PROP, 'qr-token')).rejects.toThrow('This QR belongs to a different property. Ask the guest to check their booking.');
+    await expect(board.scan(PROP, 'qr-token', manager)).rejects.toThrow('This QR belongs to a different property. Ask the guest to check their booking.');
   });
 });
 

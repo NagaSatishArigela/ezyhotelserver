@@ -148,7 +148,8 @@ describe('Payments + Ledger (e2e)', () => {
     const booking = createRes.body;
     expect(booking.baseAmountPaise).toBe(300_000);
     expect(booking.gstAmountPaise).toBe(15_000);
-    expect(booking.platformFeePaise).toBe(45_000); // commission actually captured
+    // commission actually captured (kept server-side: not in the guest's view)
+    expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).platformFeePaise).toBe(45_000);
     expect(booking.totalAmountPaise).toBe(315_000); // guest pays base + GST only
 
     // Step 1 — order

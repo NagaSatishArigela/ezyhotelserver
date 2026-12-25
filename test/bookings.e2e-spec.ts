@@ -347,7 +347,8 @@ describe('Bookings (e2e)', () => {
         .send({ qrCode: payRes.body.qrCode })
         .expect(201);
       expect(checkInRes.body.status).toBe(BookingStatus.checked_in);
-      expect(checkInRes.body.checkedInByUserId).toBe(owner.id);
+      expect(checkInRes.body.checkedInByUserId).toBeUndefined(); // staff ids stay server-side (L8)
+      expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).checkedInByUserId).toBe(owner.id);
 
       // The guest can't check themselves out either
       await request(app.getHttpServer())

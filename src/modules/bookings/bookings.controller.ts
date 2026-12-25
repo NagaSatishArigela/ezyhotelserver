@@ -6,6 +6,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { NonProductionGuard } from '../../common/guards/non-production.guard';
 import { BookingsService } from './bookings.service';
+import { GuestBookingView, guestBookingView, ownGuestView } from './booking-views';
 import { PaymentsService } from './payments.service';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInDto } from './dto/check-in.dto';
@@ -26,14 +27,16 @@ export class BookingsController {
   @ApiOperation({ summary: 'Create a new booking (pending_payment)' })
   @Throttle({ strict: { limit: 10, ttl: 60_000 } })
   @Post()
-  create(@CurrentUser() user: JwtPayload, @Body() dto: CreateBookingDto) {
-    return this.bookings.createBooking(user.id, dto);
+  async create(@CurrentUser() user: JwtPayload, @Body() dto: CreateBookingDto): Promise<GuestBookingView> {
+    return ownGuestView(await this.bookings.createBooking(user.id, dto));
   }
 
   @ApiOperation({ summary: 'Get full booking detail' })
   @Get(':id')
-  get(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload) {
-    return this.bookings.getBooking(id, user);
+  async get(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload): Promise<GuestBookingView> {
+    const b = await this.bookings.getBooking(id, user);
+    // Only the booking's own guest gets the QR; the owner and admins never do.
+    return guestBookingView(b, { includeQr: b.guestId != null && b.guestId === user.id });
   }
 
   @ApiOperation({ summary: 'Create a payment gateway order for a pending booking' })
@@ -57,36 +60,36 @@ export class BookingsController {
   @ApiOperation({ summary: 'Verify the gateway signature and capture payment (confirms booking)' })
   @Throttle({ strict: { limit: 10, ttl: 60_000 } })
   @Post(':id/payment/verify')
-  verifyPayment(
+  async verifyPayment(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: JwtPayload,
     @Body() dto: VerifyPaymentDto,
   ) {
-    return this.payments.verifyAndCapture(id, user.id, dto);
+    return ownGuestView(await this.payments.verifyAndCapture(id, user.id, dto));
   }
 
   @ApiOperation({
     summary: 'Check in using the booking QR code (property owner/manager/staff or admin; guests get 403 — check-in happens at the desk)',
   })
   @Post(':id/check-in')
-  checkIn(
+  async checkIn(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: JwtPayload,
     @Body() dto: CheckInDto,
   ) {
-    return this.bookings.checkIn(id, dto, user);
+    return guestBookingView(await this.bookings.checkIn(id, dto, user), { includeQr: false });
   }
 
   @ApiOperation({ summary: 'Check out a booking (property owner/manager/staff or admin; guests get 403)' })
   @Post(':id/check-out')
-  checkOut(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload) {
-    return this.bookings.checkOut(id, user);
+  async checkOut(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload) {
+    return guestBookingView(await this.bookings.checkOut(id, user), { includeQr: false });
   }
 
   @ApiOperation({ summary: 'Cancel a confirmed booking' })
   @Post(':id/cancel')
-  cancel(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: CancelBookingDto) {
-    return this.bookings.cancel(id, user.id, dto);
+  async cancel(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: CancelBookingDto) {
+    return ownGuestView(await this.bookings.cancel(id, user.id, dto));
   }
 
   @ApiOperation({ summary: 'Price extra hours for my booking (capped) and check the room is free' })
@@ -98,8 +101,9 @@ export class BookingsController {
   @ApiOperation({ summary: 'Create a gateway order for extra hours (free extensions apply at once)' })
   @Throttle({ strict: { limit: 10, ttl: 60_000 } })
   @Post(':id/extend/order')
-  extendOrder(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: ExtendHoursDto) {
-    return this.payments.createExtensionOrder(id, user.id, dto.hours);
+  async extendOrder(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: ExtendHoursDto) {
+    const r = await this.payments.createExtensionOrder(id, user.id, dto.hours);
+    return 'booking' in r && r.booking ? { ...r, booking: ownGuestView(r.booking) } : r;
   }
 
   @ApiOperation({ summary: 'Sandbox only: simulate the checkout widget signing an extension payment' })
@@ -116,11 +120,11 @@ export class BookingsController {
   @ApiOperation({ summary: 'Verify the extension payment and apply the extra hours' })
   @Throttle({ strict: { limit: 10, ttl: 60_000 } })
   @Post(':id/extend/verify')
-  extendVerify(
+  async extendVerify(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: JwtPayload,
     @Body() dto: VerifyExtensionDto,
   ) {
-    return this.payments.verifyExtension(id, user.id, dto);
+    return ownGuestView(await this.payments.verifyExtension(id, user.id, dto));
   }
 }

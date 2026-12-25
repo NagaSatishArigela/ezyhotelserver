@@ -43,6 +43,7 @@ import { sellableRooms } from './capacity';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInDto } from './dto/check-in.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import { ownGuestView } from './booking-views';
 import { HOURS_PER_DAY, PricingError, Quote } from './pricing/pricing';
 import { PreviewInput, PreviewResult, PublicQuote, previewPrices, publicQuote } from './pricing/pricing-preview';
 import { PricingConfig, PricingService } from './pricing/pricing.service';
@@ -324,7 +325,8 @@ export class BookingsService {
 
   async listMyBookings(guestId: string, status: BookingStatus | undefined, page: number, limit: number) {
     const [items, total] = await this.repo.findManyByGuest(guestId, status, (page - 1) * limit, limit);
-    return { items, total, page, limit };
+    // Explicit field list (never ID ciphertext, flags, staff ids or ownerId).
+    return { items: items.map(ownGuestView), total, page, limit };
   }
 
   // Owner analytics over a look-back window: daily revenue (IST days), mix by

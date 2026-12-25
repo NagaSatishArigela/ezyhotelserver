@@ -164,9 +164,11 @@ describe('M11 front desk (e2e)', () => {
     it('checks in an Indian guest with the last 4 digits, stores them encrypted and masks them', async () => {
       const b = await f.seedBooking(property, room);
       const res = await asManager('post', bk(b.id, '/check-in')).send(indianGuest).expect(200);
-      expect(res.body).toMatchObject({ status: 'checked_in', roomNumber: '101', guestIdType: 'aadhaar', nationality: 'Indian', formCStatus: 'not_needed', guestIdMasked: '••1234', checkedInByUserId: manager.id });
+      expect(res.body).toMatchObject({ status: 'checked_in', roomNumber: '101', guestIdType: 'aadhaar', nationality: 'Indian', formCStatus: 'not_needed', guestIdMasked: '••1234' });
       expect(res.body.guestIdLast4Encrypted).toBeUndefined();
+      expect(res.body.checkedInByUserId).toBeUndefined(); // staff ids stay server-side (L8)
       const row = await f.prisma.booking.findUniqueOrThrow({ where: { id: b.id } });
+      expect(row.checkedInByUserId).toBe(manager.id);
       expect(row.guestIdLast4Encrypted).toBeTruthy();
       expect(row.guestIdLast4Encrypted).not.toContain('1234');
       expect(row.qrCode).toBeNull();
@@ -269,8 +271,10 @@ describe('M11 front desk (e2e)', () => {
       const b = await f.seedBooking(property, room, { checkInAt: new Date(Date.now() + HOUR_MS), guestId: guest.id });
       await asManager('post', bk(b.id, '/cancel')).send({ reason: 'no' }).expect(400);
       const res = await asManager('post', bk(b.id, '/cancel')).send({ reason: 'Water leak in the room' }).expect(200);
-      expect(res.body).toMatchObject({ status: 'cancelled', refundAmountPaise: b.totalAmountPaise, cancelReason: 'Water leak in the room' });
-      expect(res.body.cancelledBy).toBe(`staff:${manager.id}`);
+      // Managers don't see money unless the owner allows it (M2); the row has the full refund.
+      expect(res.body).toMatchObject({ status: 'cancelled', refundAmountPaise: null, cancelReason: 'Water leak in the room', cancelledBy: 'hotel' });
+      const row = await f.prisma.booking.findUniqueOrThrow({ where: { id: b.id } });
+      expect(row).toMatchObject({ refundAmountPaise: b.totalAmountPaise, cancelledBy: `staff:${manager.id}` });
       await asManager('post', bk(b.id, '/cancel')).send({ reason: 'Water leak in the room' }).expect(409);
     });
 
@@ -349,17 +353,19 @@ describe('M11 front desk (e2e)', () => {
       expect(res.body).toMatchObject({
         status: 'checked_in',
         source: 'walk_in',
-        guestId: null,
         roomNumber: '201',
         durationHours: 3,
-        baseAmountPaise: 60_000,
-        gstAmountPaise: 3_000,
-        totalAmountPaise: 63_000,
-        platformFeePaise: 0,
+        // Managers don't see money fields (M2) but do get the walk-in quote they charged.
+        baseAmountPaise: null,
+        totalAmountPaise: null,
+        quote: expect.objectContaining({ basePaise: 60_000, gstPaise: 3_000, totalPaise: 63_000 }),
+        paymentMethod: 'cash',
         isFlagged: false,
         guestIdMasked: '••4321',
-        createdByUserId: manager.id,
       });
+      expect(res.body.createdByUserId).toBeUndefined();
+      const row = await f.prisma.booking.findUniqueOrThrow({ where: { id: res.body.id } });
+      expect(row).toMatchObject({ guestId: null, baseAmountPaise: 60_000, gstAmountPaise: 3_000, totalAmountPaise: 63_000, platformFeePaise: 0, createdByUserId: manager.id });
       expect(new Date(res.body.checkInAt).getUTCSeconds()).toBe(0);
       expect(res.body.qrCode).toBeUndefined();
 
@@ -429,14 +435,17 @@ describe('M11 front desk (e2e)', () => {
         .expect(201);
 
       const res = await asManager('post', desk('/walk-ins')).send(walkInBody({ guestPhone: '+91 98111 22233' })).expect(201);
-      expect(res.body).toMatchObject({ isFlagged: true, flagType: 'walk_in_after_app_booking' });
-      expect(res.body.flagNotes).toContain(created.body.bookingRef);
+      // The misuse flag is for the owner and admins only (L11): the manager never sees it.
+      expect(res.body).toMatchObject({ isFlagged: false, flagType: null, flagNotes: null });
+      const ownerView = await f.http().get(bk(res.body.id)).set('Authorization', `Bearer ${ownerToken}`).expect(200);
+      expect(ownerView.body).toMatchObject({ isFlagged: true, flagType: 'walk_in_after_app_booking' });
+      expect(ownerView.body.flagNotes).toContain(created.body.bookingRef);
       const anomalies = await f.prisma.anomaly.findMany({ where: { entityId: res.body.id } });
       expect(anomalies).toHaveLength(1);
 
       // A different phone is not flagged.
       const clean = await asManager('post', desk('/walk-ins')).send(walkInBody({ guestPhone: '9822233344', roomNumber: '202' })).expect(201);
-      expect(clean.body.isFlagged).toBe(false);
+      expect((await f.prisma.booking.findUniqueOrThrow({ where: { id: clean.body.id } })).isFlagged).toBe(false);
 
       // Contact phone on the app booking (not the account) also counts.
       const otherGuest = await f.createUser();
@@ -447,13 +456,14 @@ describe('M11 front desk (e2e)', () => {
         .send({ propertyId: property.id, roomTypeId: room.id, checkInAt: istAt(istDatePlus(3), 10).toISOString(), durationHours: 3, guestCount: 1, guestPhone: '98333 44455' })
         .expect(201);
       const viaContact = await asManager('post', desk('/walk-ins')).send(walkInBody({ guestPhone: '9833344455', roomNumber: '203' })).expect(201);
-      expect(viaContact.body.isFlagged).toBe(true);
+      expect((await f.prisma.booking.findUniqueOrThrow({ where: { id: viaContact.body.id } })).isFlagged).toBe(true);
     });
 
     it('cancelling a walk-in reverses its ledger and records the money handed back', async () => {
       const w = await asManager('post', desk('/walk-ins')).send(walkInBody()).expect(201);
       const res = await asManager('post', bk(w.body.id, '/cancel')).send({ reason: 'Guest changed their mind' }).expect(200);
-      expect(res.body).toMatchObject({ status: 'cancelled', refundAmountPaise: 63_000, paymentStatus: 'refunded' });
+      expect(res.body).toMatchObject({ status: 'cancelled', paymentStatus: 'refunded' });
+      expect((await f.prisma.booking.findUniqueOrThrow({ where: { id: w.body.id } })).refundAmountPaise).toBe(63_000);
       const pays = await f.prisma.deskPayment.findMany({ where: { bookingId: w.body.id }, orderBy: { createdAt: 'asc' } });
       expect(pays.map((p) => p.amountPaise)).toEqual([63_000, -63_000]);
       const net = await f.prisma.ledgerEntry.groupBy({ by: ['account', 'direction'], where: { refId: w.body.id }, _sum: { amountPaise: true } });

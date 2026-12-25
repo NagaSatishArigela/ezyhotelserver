@@ -38,7 +38,7 @@ import {
   roomTypeName,
   stayHoursError,
 } from './desk-rules';
-import { DeskBookingView, DeskRepository } from './desk.repository';
+import { DeskBookingView, DeskRepository, DeskViewer } from './desk.repository';
 import { OwnerBookingsQueryDto } from './dto/desk.dto';
 
 type AuthUser = { id: string; globalRole: GlobalRole };
@@ -59,11 +59,8 @@ function escapeLike(text: string): string {
   return text.replace(/[\\%_]/g, (m) => `\\${m}`);
 }
 
-export interface DeskRow extends DeskBookingView {
-  canCheckIn: boolean;
-  lateMinutes: number | null;
-  overdueMinutes: number | null;
-}
+/** A desk row is the desk booking view (canCheckIn, lateMinutes, overdueMinutes, allowedActions included). */
+export type DeskRow = DeskBookingView;
 
 /**
  * Read-side of the front desk: today board, search, scan, free rooms,
@@ -78,22 +75,31 @@ export class DeskBoardService {
     private readonly pricing: PricingService,
   ) {}
 
-  private row(b: Booking, names: Map<string, string>, now: Date, reinstated: Set<string>): DeskRow {
-    const v = this.repo.view(b, names.get(b.roomTypeId) ?? '');
-    const canCheckIn =
-      b.status === BookingStatus.confirmed &&
-      b.paymentStatus === PaymentStatus.success &&
-      checkInTimingError(b, now, reinstated.has(b.id)) === null;
-    const lateMs = now.getTime() - b.checkInAt.getTime();
-    const lateMinutes =
-      (b.status === BookingStatus.confirmed || b.status === BookingStatus.pending_payment) && lateMs > 0
-        ? Math.floor(lateMs / MINUTE_MS)
-        : null;
-    const overdueMinutes =
-      b.status === BookingStatus.checked_in && isOverdue(b.checkOutAt, now)
-        ? Math.floor((now.getTime() - b.checkOutAt.getTime()) / MINUTE_MS)
-        : null;
-    return { ...v, canCheckIn, lateMinutes, overdueMinutes };
+  /** Bookings → desk views for this viewer (extras loaded in two queries). */
+  private async rows(
+    bookings: Booking[],
+    viewer: DeskViewer,
+    names: Map<string, string>,
+    now: Date,
+    reinstated: Set<string> = new Set(),
+    withId = false,
+  ): Promise<DeskRow[]> {
+    const extras = await this.repo.extras(bookings);
+    return bookings.map((b) =>
+      this.repo.toView(b, {
+        typeName: names.get(b.roomTypeId) ?? '',
+        viewer,
+        extras: extras.get(b.id),
+        now,
+        reinstated: reinstated.has(b.id),
+        withId,
+      }),
+    );
+  }
+
+  private async viewerFor(propertyId: string, user: AuthUser): Promise<{ property: Property; viewer: DeskViewer }> {
+    const property = await this.repo.propertyOrThrow(propertyId);
+    return { property, viewer: await this.repo.viewer(user, property) };
   }
 
   // -------------------------------------------------------------------------
@@ -104,10 +110,11 @@ export class DeskBoardService {
     const now = new Date();
     const businessDate = businessDateOf(now);
     const { start, end } = businessDayBounds(businessDate);
-    const property = await this.repo.propertyOrThrow(propertyId);
-    const seeRevenue = await this.repo.canSeeRevenue(user, property);
+    const { property, viewer } = await this.viewerFor(propertyId, user);
+    const seeRevenue = viewer.seeRevenue;
     const roomTypes = await this.repo.roomTypes(propertyId);
     const names = new Map(roomTypes.map((r) => [r.id, roomTypeName(r.type)]));
+    const cfg = await this.pricing.getConfig();
 
     const [board, formCRows, flagged, reinstatedRows, latestHandover, occupying] = await Promise.all([
       this.prisma.booking.findMany({
@@ -157,7 +164,7 @@ export class DeskBoardService {
     ]);
 
     const reinstated = new Set(reinstatedRows.map((r) => r.bookingId));
-    const rows = board.map((b) => this.row(b, names, now, reinstated));
+    const rows = await this.rows(board, viewer, names, now, reinstated);
     const arrivals = rows.filter((r) => r.status === BookingStatus.confirmed || r.status === BookingStatus.pending_payment);
     const inHouse = rows.filter((r) => r.status === BookingStatus.checked_in);
     const overdue = inHouse.filter((r) => r.overdueMinutes !== null);
@@ -178,8 +185,11 @@ export class DeskBoardService {
     for (const b of formCRows) {
       attention.push({ kind: 'form_c_due', bookingId: b.id, bookingRef: b.bookingRef, guestName: b.guestName, text: 'Form C due within 24 hours of check-in' });
     }
-    for (const b of flagged) {
-      attention.push({ kind: 'flagged', bookingId: b.id, bookingRef: b.bookingRef, guestName: b.guestName, text: b.flagNotes ?? 'Flagged for review' });
+    // Misuse flags and their notes are for the owner and admins only (L11).
+    if (viewer.isOwner) {
+      for (const b of flagged) {
+        attention.push({ kind: 'flagged', bookingId: b.id, bookingRef: b.bookingRef, guestName: b.guestName, text: b.flagNotes ?? 'Flagged for review' });
+      }
     }
     for (const id of reinstated) {
       const b = board.find((x) => x.id === id);
@@ -202,6 +212,10 @@ export class DeskBoardService {
       now,
       businessDate,
       window: { from: start, to: end },
+      // Settings the desk forms need (M11b).
+      requireGuestId: property.requireGuestId,
+      minBookingHours: Math.max(cfg.minBookingHours, property.minBookingHours ?? DEFAULT_MIN_BOOKING_HOURS),
+      maxStayHours: cfg.maxStayDays * 24,
       arrivals,
       inHouse,
       departures,
@@ -248,7 +262,7 @@ export class DeskBoardService {
   // Search and scan
   // -------------------------------------------------------------------------
 
-  async search(propertyId: string, q: string) {
+  async search(propertyId: string, q: string, user: AuthUser) {
     const terms = parseSearch(q);
     if (!terms) return [];
     const pattern = `%${escapeLike(terms.text)}%`;
@@ -271,12 +285,12 @@ export class DeskBoardService {
       orderBy: { checkInAt: 'desc' },
     });
     const names = await this.repo.typeNames(propertyId);
-    const now = new Date();
-    return bookings.map((b) => this.row(b, names, now, new Set()));
+    const { viewer } = await this.viewerFor(propertyId, user);
+    return this.rows(bookings, viewer, names, new Date());
   }
 
   /** Look up a guest's QR. Plain 409 messages for the cases the desk must explain. */
-  async scan(propertyId: string, qrCode: string) {
+  async scan(propertyId: string, qrCode: string, user: AuthUser) {
     const code = (qrCode ?? '').trim();
     const b = code ? await this.prisma.booking.findFirst({ where: { qrCode: code } }) : null;
     if (!b) {
@@ -304,7 +318,8 @@ export class DeskBoardService {
     const timing = checkInTimingError(b, new Date(), await this.repo.wasReinstated(b.id));
     if (timing) throw new ConflictException(timing);
     const names = await this.repo.typeNames(propertyId);
-    return { booking: this.repo.view(b, names.get(b.roomTypeId) ?? '', true) };
+    const { viewer } = await this.viewerFor(propertyId, user);
+    return { booking: await this.repo.viewOne(b, { typeName: names.get(b.roomTypeId) ?? '', viewer, withId: true }) };
   }
 
   // -------------------------------------------------------------------------
@@ -393,6 +408,7 @@ export class DeskBoardService {
           name: roomTypeName(rt.type),
           count: rt.count,
           outOfOrder: rt.outOfOrderCount,
+          outOfOrderReason: rt.outOfOrderReason,
           paused: rt.isPaused,
           hours: hourBuckets(intervals, sellableRooms(rt), start, 24),
           bookings: mine.map((b) => ({
@@ -644,7 +660,7 @@ export class DeskBoardService {
   // Owner bookings list / detail / dashboard
   // -------------------------------------------------------------------------
 
-  async listBookings(propertyId: string, query: OwnerBookingsQueryDto) {
+  async listBookings(propertyId: string, query: OwnerBookingsQueryDto, user: AuthUser) {
     const where: Prisma.BookingWhereInput = { propertyId };
     if (query.status) where.status = query.status;
     if (query.source) where.source = query.source;
@@ -672,37 +688,46 @@ export class DeskBoardService {
       this.prisma.booking.count({ where }),
     ]);
     const names = await this.repo.typeNames(propertyId);
-    const now = new Date();
-    return { items: items.map((b) => this.row(b, names, now, new Set())), total, page, limit };
+    const { viewer } = await this.viewerFor(propertyId, user);
+    return { items: await this.rows(items, viewer, names, new Date()), total, page, limit };
   }
 
-  async bookingDetail(propertyId: string, bookingId: string) {
+  async bookingDetail(propertyId: string, bookingId: string, user: AuthUser) {
     const b = await this.repo.bookingOrThrow(propertyId, bookingId);
-    const [notes, activity, extensions, deskPayments, rt, reinstated] = await Promise.all([
+    const [notes, activity, extensions, deskPayments, rt, reinstated, { viewer }] = await Promise.all([
       this.prisma.bookingNote.findMany({ where: { bookingId: b.id, propertyId }, orderBy: { createdAt: 'asc' } }),
       this.prisma.bookingActivity.findMany({ where: { bookingId: b.id, propertyId }, orderBy: { createdAt: 'asc' } }),
       this.prisma.bookingExtension.findMany({ where: { bookingId: b.id }, orderBy: { createdAt: 'asc' } }),
       this.prisma.deskPayment.findMany({ where: { bookingId: b.id, propertyId }, orderBy: { createdAt: 'asc' } }),
       this.prisma.roomType.findFirst({ where: { id: b.roomTypeId, propertyId }, select: { type: true } }),
       this.repo.wasReinstated(b.id),
+      this.viewerFor(propertyId, user),
     ]);
     const names = new Map([[b.roomTypeId, rt ? roomTypeName(rt.type) : '']]);
-    const now = new Date();
-    const row = this.row(b, names, now, reinstated ? new Set([b.id]) : new Set());
+    const [row] = await this.rows([b], viewer, names, new Date(), reinstated ? new Set([b.id]) : new Set(), true);
     return {
       ...row,
-      guestIdMasked: maskGuestId(this.repo.decryptLast4(b.guestIdLast4Encrypted)),
       notes,
       activity,
-      extensions,
+      extensions: extensions.map((e) => ({
+        id: e.id,
+        oldCheckOutAt: e.oldCheckOutAt,
+        newCheckOutAt: e.newCheckOutAt,
+        hoursAdded: e.hoursAdded,
+        amountPaise: e.amountPaise,
+        gstPaise: e.gstPaise,
+        actor: e.actor,
+        reason: e.reason,
+        createdAt: e.createdAt,
+      })),
       deskPayments,
-      flags: { isFlagged: b.isFlagged, flagType: b.flagType, flagNotes: b.flagNotes },
+      flags: { isFlagged: row.isFlagged, flagType: row.flagType, flagNotes: row.flagNotes },
     };
   }
 
   async dashboard(propertyId: string, user: AuthUser) {
-    const property: Property = await this.repo.propertyOrThrow(propertyId);
-    const seeRevenue = await this.repo.canSeeRevenue(user, property);
+    const { viewer } = await this.viewerFor(propertyId, user);
+    const seeRevenue = viewer.seeRevenue;
     const now = new Date();
     const { start: todayStart, end: todayEnd } = istDayBounds(istDateString(now));
     const weekAgo = new Date(now.getTime() - 7 * 24 * HOUR_MS);
@@ -731,7 +756,7 @@ export class DeskBoardService {
       walkInsToday,
       canSeeRevenue: seeRevenue,
       revenuePaise: revenue ? revenue._sum.totalAmountPaise ?? 0 : null,
-      recent: recent.map((b) => this.row(b, names, now, new Set())),
+      recent: await this.rows(recent, viewer, names, now),
     };
   }
 }

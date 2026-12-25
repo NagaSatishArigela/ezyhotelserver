@@ -50,15 +50,19 @@ export class DeskController {
 
   @ApiOperation({ summary: 'Find up to 10 bookings by booking number, guest name or phone digits' })
   @Get('search')
-  search(@Param('propertyId', ParseUUIDPipe) propertyId: string, @Query() query: DeskSearchQueryDto) {
-    return this.board.search(propertyId, query.q);
+  search(
+    @Param('propertyId', ParseUUIDPipe) propertyId: string,
+    @Query() query: DeskSearchQueryDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.board.search(propertyId, query.q, user);
   }
 
   @ApiOperation({ summary: 'Look up a guest QR (409 with a plain message when it cannot be used)' })
   @HttpCode(HttpStatus.OK)
   @Post('scan')
-  scan(@Param('propertyId', ParseUUIDPipe) propertyId: string, @Body() dto: DeskScanDto) {
-    return this.board.scan(propertyId, dto.qrCode);
+  scan(@Param('propertyId', ParseUUIDPipe) propertyId: string, @Body() dto: DeskScanDto, @CurrentUser() user: JwtPayload) {
+    return this.board.scan(propertyId, dto.qrCode, user);
   }
 
   @ApiOperation({ summary: 'Room types free for a stay of N hours from now (or from)' })

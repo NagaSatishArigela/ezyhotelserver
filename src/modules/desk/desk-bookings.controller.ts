@@ -50,8 +50,12 @@ export class DeskBookingsController {
 
   @ApiOperation({ summary: "List a property's bookings (status, source, q, IST date filters)" })
   @Get('bookings')
-  list(@Param('propertyId', ParseUUIDPipe) propertyId: string, @Query() query: OwnerBookingsQueryDto) {
-    return this.board.listBookings(propertyId, query);
+  list(
+    @Param('propertyId', ParseUUIDPipe) propertyId: string,
+    @Query() query: OwnerBookingsQueryDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.board.listBookings(propertyId, query, user);
   }
 
   @ApiOperation({ summary: 'Booking detail with notes, history, extensions and desk payments' })
@@ -59,8 +63,9 @@ export class DeskBookingsController {
   detail(
     @Param('propertyId', ParseUUIDPipe) propertyId: string,
     @Param('bookingId', ParseUUIDPipe) bookingId: string,
+    @CurrentUser() user: JwtPayload,
   ) {
-    return this.board.bookingDetail(propertyId, bookingId);
+    return this.board.bookingDetail(propertyId, bookingId, user);
   }
 
   @ApiOperation({ summary: 'Dashboard headline stats (revenue null for managers unless the owner allows it)' })

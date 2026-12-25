@@ -1,6 +1,7 @@
 import {
   businessDateOf,
   businessDayBounds,
+  checkInHistory,
   checkInTimingError,
   deskSaleLegs,
   deskTotals,
@@ -36,6 +37,13 @@ describe('desk-rules: labels and masks', () => {
 
   it('maskGuestId shows only the last 4 behind dots', () => {
     expect(maskGuestId('1234')).toBe('••1234');
+  });
+
+  it('history lines never carry ID digits (M1)', () => {
+    const line = checkInHistory({ roomNumber: '104', guestIdType: 'aadhaar', guestIdLast4: '3310', nationality: 'Indian', guestCount: 1, formCStatus: 'not_needed' });
+    expect(line).toBe('Checked in · room 104 · ID recorded: Aadhaar');
+    expect(line).not.toMatch(/\d{4}/);
+    expect(checkInHistory({ roomNumber: '9', guestIdType: null, guestIdLast4: null, nationality: 'Indian', guestCount: 1, formCStatus: 'not_needed' })).toBe('Checked in · room 9');
     expect(maskGuestId(null)).toBeNull();
   });
 

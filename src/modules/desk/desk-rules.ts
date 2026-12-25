@@ -276,10 +276,18 @@ export function validateGuestDetails(
   };
 }
 
-/** History line for a check-in: "Checked in · room 104 · Aadhaar ••3310". */
+/**
+ * " · ID recorded: Aadhaar" when an ID was recorded, else "". History rows
+ * never carry the digits (security review M1): only the decrypting booking
+ * views show "••1234".
+ */
+export function idRecordedLabel(d: Pick<GuestDetails, 'guestIdType' | 'guestIdLast4'>): string {
+  return d.guestIdLast4 || d.guestIdType ? ` · ID recorded: ${idLabel(d.guestIdType)}` : '';
+}
+
+/** History line for a check-in: "Checked in · room 104 · ID recorded: Aadhaar". */
 export function checkInHistory(d: GuestDetails): string {
-  const id = d.guestIdLast4 ? ` · ${idLabel(d.guestIdType)} ••${d.guestIdLast4}` : '';
-  return `Checked in · room ${d.roomNumber}${id}`;
+  return `Checked in · room ${d.roomNumber}${idRecordedLabel(d)}`;
 }
 
 // ---------------------------------------------------------------------------

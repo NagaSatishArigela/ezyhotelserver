@@ -51,7 +51,7 @@ import {
   deskSaleLegs,
   earlyCheckoutMessage,
   floorToMinute,
-  idLabel,
+  idRecordedLabel,
   inr,
   maskGuestId,
   maxGuestsAtCheckIn,
@@ -72,7 +72,7 @@ import {
   validateGuestDetails,
   validateWalkInGuest,
 } from './desk-rules';
-import { DeskActor, DeskRepository } from './desk.repository';
+import { DeskActor, DeskRepository, DeskViewer } from './desk.repository';
 import {
   DeskCheckInDto,
   DeskCheckOutDto,
@@ -216,7 +216,7 @@ export class DeskActionsService {
         at: now.toISOString(),
       });
     }
-    return this.repo.view(updated, roomTypeName(rt.type), true);
+    return this.repo.viewOne(updated, { typeName: roomTypeName(rt.type), viewer: await this.repo.viewer(user, property), withId: true });
   }
 
   async checkOut(propertyId: string, bookingId: string, dto: DeskCheckOutDto, user: AuthUser) {
@@ -258,7 +258,10 @@ export class DeskActionsService {
         at: now.toISOString(),
       });
     }
-    return this.repo.view(updated, await this.typeName(propertyId, updated.roomTypeId));
+    return this.repo.viewOne(updated, {
+      typeName: await this.typeName(propertyId, updated.roomTypeId),
+      viewer: await this.viewerFor(propertyId, user),
+    });
   }
 
   async noShow(propertyId: string, bookingId: string, dto: DeskOptionalReasonDto, user: AuthUser) {
@@ -292,7 +295,10 @@ export class DeskActionsService {
         reason: why || 'Marked as a no-show by the hotel desk.',
       });
     }
-    return this.repo.view(updated, await this.typeName(propertyId, updated.roomTypeId));
+    return this.repo.viewOne(updated, {
+      typeName: await this.typeName(propertyId, updated.roomTypeId),
+      viewer: await this.viewerFor(propertyId, user),
+    });
   }
 
   async reinstate(propertyId: string, bookingId: string, reason: string, user: AuthUser) {
@@ -329,7 +335,7 @@ export class DeskActionsService {
     });
     // TODO(notifications): the prototype says "The owner is notified" — no
     // owner-alert event exists yet; the History row is the audit trail.
-    return this.repo.view(updated, typeName);
+    return this.repo.viewOne(updated, { typeName, viewer: await this.viewerFor(updated.propertyId, user) });
   }
 
   // -------------------------------------------------------------------------
@@ -346,7 +352,7 @@ export class DeskActionsService {
     const typeName = await this.typeName(propertyId, booking.roomTypeId);
 
     if (booking.source === BookingSource.walk_in) {
-      return this.cancelWalkIn(booking, why, actor, now, typeName);
+      return this.cancelWalkIn(booking, why, actor, now, typeName, user);
     }
 
     const cancellable: BookingStatus[] = [BookingStatus.confirmed, BookingStatus.pending_payment];
@@ -390,7 +396,7 @@ export class DeskActionsService {
         refundAmountPaise,
       });
     }
-    return this.repo.view(updated, typeName);
+    return this.repo.viewOne(updated, { typeName, viewer: await this.viewerFor(updated.propertyId, user) });
   }
 
   /**
@@ -398,7 +404,7 @@ export class DeskActionsService {
    * and record negative desk-payment rows so the shift's cash/UPI/card totals
    * show the money handed back.
    */
-  private async cancelWalkIn(booking: Booking, why: string, actor: DeskActor, now: Date, typeName: string) {
+  private async cancelWalkIn(booking: Booking, why: string, actor: DeskActor, now: Date, typeName: string, user: AuthUser) {
     const cancellable: BookingStatus[] = [BookingStatus.checked_in, BookingStatus.confirmed];
     if (!cancellable.includes(booking.status)) {
       throw new ConflictException('This walk-in can no longer be cancelled.');
@@ -461,7 +467,7 @@ export class DeskActionsService {
       );
       return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
     });
-    return this.repo.view(updated, typeName);
+    return this.repo.viewOne(updated, { typeName, viewer: await this.viewerFor(updated.propertyId, user) });
   }
 
   // -------------------------------------------------------------------------
@@ -513,7 +519,11 @@ export class DeskActionsService {
       );
       return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
     });
-    return this.repo.view(updated, await this.typeName(propertyId, updated.roomTypeId), true);
+    return this.repo.viewOne(updated, {
+      typeName: await this.typeName(propertyId, updated.roomTypeId),
+      viewer: await this.viewerFor(propertyId, user),
+      withId: true,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -649,7 +659,8 @@ export class DeskActionsService {
         extensionAmountPaise: q.totalPaise,
       });
     }
-    return { booking: this.repo.view(updated, typeName), extension: result.ext, deskPayment: result.deskPayment, quote: q };
+    const view = await this.repo.viewOne(updated, { typeName, viewer: await this.repo.viewer(user, property) });
+    return { booking: view, extension: result.ext, deskPayment: result.deskPayment, quote: q };
   }
 
   /**
@@ -809,7 +820,7 @@ export class DeskActionsService {
         );
       }
 
-      const idPart = d.guestIdLast4 ? ` · ${idLabel(d.guestIdType)} ••${d.guestIdLast4}` : '';
+      const idPart = idRecordedLabel(d);
       await this.repo.activity(
         tx,
         booking,
@@ -842,7 +853,7 @@ export class DeskActionsService {
         flagNotes: created.booking.flagNotes,
       });
     }
-    const view = this.repo.view(created.booking, typeName);
+    const view = await this.repo.viewOne(created.booking, { typeName, viewer: await this.repo.viewer(user, property) });
     return { ...view, guestIdMasked: maskGuestId(created.last4), quote };
   }
 
@@ -921,6 +932,10 @@ export class DeskActionsService {
   }
 
   // -------------------------------------------------------------------------
+
+  private async viewerFor(propertyId: string, user: AuthUser): Promise<DeskViewer> {
+    return this.repo.viewer(user, await this.repo.propertyOrThrow(propertyId));
+  }
 
   private async typeName(propertyId: string, roomTypeId: string): Promise<string> {
     const rt = await this.prisma.roomType.findFirst({ where: { id: roomTypeId, propertyId }, select: { type: true } });

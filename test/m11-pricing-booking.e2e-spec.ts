@@ -183,13 +183,17 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
         baseAmountPaise: 100_000,
         gstAmountPaise: 5_000,
         totalAmountPaise: 105_000,
-        platformFeePaise: 15_000,
         fullDays: 0,
         extraHours: 8,
         status: 'pending_payment',
       });
       expect(Number(res.body.gstRatePct)).toBe(5);
-      expect(res.body.pricingSnapshot).toMatchObject({ capApplied: true, gstBasis: 'room_day_price', commissionPct: 15 });
+      // The commission (platformFeePaise, pricingSnapshot) stays server-side (L8).
+      expect(res.body.platformFeePaise).toBeUndefined();
+      expect(res.body.pricingSnapshot).toBeUndefined();
+      const saved = await f.prisma.booking.findUniqueOrThrow({ where: { id: res.body.id } });
+      expect(saved.platformFeePaise).toBe(15_000);
+      expect(saved.pricingSnapshot).toMatchObject({ capApplied: true, gstBasis: 'room_day_price', commissionPct: 15 });
       expect(new Date(res.body.checkOutAt).getTime()).toBe(istAt(date, 18).getTime());
       expect(new Date(res.body.blockedUntil).getTime()).toBe(istAt(date, 18, 30).getTime());
 
