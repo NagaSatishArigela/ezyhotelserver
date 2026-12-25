@@ -19,6 +19,7 @@ import { BookingsService } from '../src/modules/bookings/bookings.service';
 import { PrismaService } from '../src/modules/database/prisma.service';
 import { createTestApp } from './utils/test-app';
 import { resetDatabase } from './utils/reset-database';
+import { e2eSessionId } from './utils/e2e-session';
 
 /**
  * E2E coverage for the M3 booking lifecycle, exercised over real HTTP
@@ -31,6 +32,16 @@ import { resetDatabase } from './utils/reset-database';
  *   npm run prisma:migrate:test
  *   npm run test:e2e
  */
+// M11: app check-ins start on the hour or half hour (IST window is opened with
+// nightDesk on the seeded properties so the suite runs at any time of day).
+function nextHalfHour(minutesAhead: number): Date {
+  const d = new Date(Date.now() + minutesAhead * 60 * 1000);
+  d.setUTCSeconds(0, 0);
+  const m = d.getUTCMinutes();
+  if (m % 30 !== 0) d.setUTCMinutes(m + (30 - (m % 30)));
+  return d;
+}
+
 describe('Bookings (e2e)', () => {
   let app: INestApplication;
   let prisma: PrismaService;
@@ -63,20 +74,21 @@ describe('Bookings (e2e)', () => {
     return prisma.user.create({
       data: {
         phone: String(phoneCounter),
-        email: `user${phoneCounter}@quicknest.test`,
+        email: `user${phoneCounter}@ezyhotels.test`,
         passwordHash: 'not-used-in-e2e',
         globalRole: GlobalRole.USER,
         status: UserStatus.active,
         isPhoneVerified: true,
         isEmailVerified: true,
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
   }
 
   async function tokenFor(user: User): Promise<string> {
+    const sessionId = await e2eSessionId(prisma, user.id);
     return jwt.signAsync(
-      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId: 'e2e-session' },
+      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId },
       {
         secret: config.getOrThrow<string>('JWT_ACCESS_SECRET'),
         expiresIn: 15 * 60,
@@ -86,17 +98,21 @@ describe('Bookings (e2e)', () => {
   }
 
   async function seedProperty(owner: User, overrides: Partial<Property> = {}): Promise<Property> {
-    return prisma.property.create({
+    // Approval gives the owner an OWNER membership; desk actions check it.
+    const property = await prisma.property.create({
       data: {
         name: 'PayPerHour Test Hotel',
         ownerId: owner.id,
         status: PropertyStatus.approved,
         bookingPolicy: BookingPolicy.both,
         minBookingHours: 3,
+        nightDesk: true,
         amenities: [],
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
+    await prisma.userPropertyRole.create({ data: { userId: owner.id, propertyId: property.id, role: PropertyRole.OWNER } });
+    return property;
   }
 
   async function seedRoomType(propertyId: string, overrides: Partial<RoomType> = {}): Promise<RoomType> {
@@ -108,7 +124,7 @@ describe('Bookings (e2e)', () => {
         hourlyRatePaise: 100000,
         fulldayRatePaise: 600000,
         maxOccupancy: 2,
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
   }
@@ -116,10 +132,10 @@ describe('Bookings (e2e)', () => {
   function createBookingPayload(overrides: Record<string, unknown> = {}) {
     return {
       bookingType: BookingType.hourly,
-      checkInAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      checkInAt: nextHalfHour(5).toISOString(),
       durationHours: 3,
       guestCount: 2,
-      ...overrides,
+      ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
     };
   }
 
@@ -234,7 +250,7 @@ describe('Bookings (e2e)', () => {
       const property = await seedProperty(owner);
       const roomType = await seedRoomType(property.id, { count: 1 });
 
-      const checkInAt = new Date(Date.now() + 60 * 60 * 1000); // +1h
+      const checkInAt = nextHalfHour(60); // ~+1h
 
       await request(app.getHttpServer())
         .post('/bookings')
@@ -250,7 +266,7 @@ describe('Bookings (e2e)', () => {
         .expect(201);
 
       // Overlapping window (+2h, while the first booking occupies +1h..+4h)
-      const overlappingCheckIn = new Date(Date.now() + 2 * 60 * 60 * 1000);
+      const overlappingCheckIn = new Date(checkInAt.getTime() + 60 * 60 * 1000);
 
       await request(app.getHttpServer())
         .post('/bookings')
@@ -284,7 +300,8 @@ describe('Bookings (e2e)', () => {
       const booking = createRes.body;
       expect(booking.status).toBe(BookingStatus.pending_payment);
       expect(booking.baseAmountPaise).toBe(roomType.hourlyRatePaise! * 3);
-      expect(booking.gstAmountPaise).toBe(Math.round(booking.baseAmountPaise * 0.18));
+      // Day price ₹6,000 ≤ ₹7,500 → 5 % GST slab (M11).
+      expect(booking.gstAmountPaise).toBe(Math.round(booking.baseAmountPaise * 0.05));
       expect(booking.totalAmountPaise).toBe(booking.baseAmountPaise + booking.gstAmountPaise);
 
       // Pay (order → checkout → verify)
@@ -307,25 +324,47 @@ describe('Bookings (e2e)', () => {
         .expect(200);
       expect(getRes.body.id).toBe(booking.id);
 
-      // Check-in with the wrong QR code fails
-      await request(app.getHttpServer())
-        .post(`/bookings/${booking.id}/check-in`)
-        .set('Authorization', `Bearer ${token}`)
-        .send({ qrCode: 'wrong-code' })
-        .expect(409);
+      // Rounded check-in may be up to 30 min away; bring it inside the 15-min early window.
+      await prisma.booking.update({ where: { id: booking.id }, data: { checkInAt: new Date() } });
 
-      // Check-in with the correct QR code succeeds
-      const checkInRes = await request(app.getHttpServer())
+      // M11: check-in happens at the hotel desk. The guest can't mark
+      // themselves checked in (or out) with their own QR.
+      const selfCheckIn = await request(app.getHttpServer())
         .post(`/bookings/${booking.id}/check-in`)
         .set('Authorization', `Bearer ${token}`)
         .send({ qrCode: payRes.body.qrCode })
+        .expect(403);
+      expect(selfCheckIn.body.error.message).toMatch(/hotel desk/);
+
+      const ownerToken = await tokenFor(owner);
+
+      // Check-in by the property with the wrong QR code fails
+      await request(app.getHttpServer())
+        .post(`/bookings/${booking.id}/check-in`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ qrCode: 'wrong-code' })
+        .expect(409);
+
+      // Check-in by the property with the guest's QR code succeeds
+      const checkInRes = await request(app.getHttpServer())
+        .post(`/bookings/${booking.id}/check-in`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ qrCode: payRes.body.qrCode })
         .expect(201);
       expect(checkInRes.body.status).toBe(BookingStatus.checked_in);
+      expect(checkInRes.body.checkedInByUserId).toBeUndefined(); // staff ids stay server-side (L8)
+      expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).checkedInByUserId).toBe(owner.id);
 
-      // Check-out
-      const checkOutRes = await request(app.getHttpServer())
+      // The guest can't check themselves out either
+      await request(app.getHttpServer())
         .post(`/bookings/${booking.id}/check-out`)
         .set('Authorization', `Bearer ${token}`)
+        .expect(403);
+
+      // Check-out by the property
+      const checkOutRes = await request(app.getHttpServer())
+        .post(`/bookings/${booking.id}/check-out`)
+        .set('Authorization', `Bearer ${ownerToken}`)
         .expect(201);
       expect(checkOutRes.body.status).toBe(BookingStatus.completed);
 
@@ -381,7 +420,7 @@ describe('Bookings (e2e)', () => {
       const property = await seedProperty(owner);
       const roomType = await seedRoomType(property.id);
 
-      const checkInAt = new Date(Date.now() + 3 * 60 * 60 * 1000); // +3h
+      const checkInAt = nextHalfHour(180); // ~+3h
       const createRes = await request(app.getHttpServer())
         .post('/bookings')
         .set('Authorization', `Bearer ${token}`)
@@ -413,7 +452,7 @@ describe('Bookings (e2e)', () => {
       const property = await seedProperty(owner);
       const roomType = await seedRoomType(property.id);
 
-      const checkInAt = new Date(Date.now() + 60 * 60 * 1000); // +1h
+      const checkInAt = nextHalfHour(60); // ~+1h (still under 2 h)
       const createRes = await request(app.getHttpServer())
         .post('/bookings')
         .set('Authorization', `Bearer ${token}`)
@@ -494,11 +533,7 @@ describe('Bookings (e2e)', () => {
       const guestToken = await tokenFor(guest);
       const ownerToken = await tokenFor(owner);
       const property = await seedProperty(owner);
-      const roomType = await seedRoomType(property.id);
-
-      await prisma.userPropertyRole.create({
-        data: { userId: owner.id, propertyId: property.id, role: PropertyRole.OWNER },
-      });
+      const roomType = await seedRoomType(property.id); // seedProperty adds the OWNER membership
 
       const createRes = await request(app.getHttpServer())
         .post('/bookings')
@@ -536,7 +571,7 @@ describe('Bookings (e2e)', () => {
       const property = await seedProperty(owner);
       const roomType = await seedRoomType(property.id, { count: 2 });
 
-      const checkInAt = new Date(Date.now() + 60 * 60 * 1000);
+      const checkInAt = nextHalfHour(60);
       await request(app.getHttpServer())
         .post('/bookings')
         .set('Authorization', `Bearer ${token}`)
@@ -549,14 +584,22 @@ describe('Bookings (e2e)', () => {
         )
         .expect(201);
 
-      const today = new Date().toISOString().slice(0, 10);
+      // The availability day is the IST calendar day of the check-in.
+      const today = new Date(checkInAt.getTime() + 330 * 60 * 1000).toISOString().slice(0, 10);
       const res = await request(app.getHttpServer())
         .get(`/properties/${property.id}/availability`)
         .query({ roomTypeId: roomType.id, date: today })
         .expect(200);
 
       expect(res.body.totalRooms).toBe(2);
-      expect(res.body.bookedIntervals).toHaveLength(1);
+      // Counts only (L9): no booked intervals of other guests.
+      expect(res.body.bookedIntervals).toBeUndefined();
+      expect(res.body.hours).toHaveLength(24);
+      const hourOfStay = res.body.hours.find((h: { at: string }) => {
+        const at = new Date(h.at).getTime();
+        return at <= checkInAt.getTime() && checkInAt.getTime() < at + 60 * 60 * 1000;
+      });
+      expect(hourOfStay?.free).toBe(1);
     });
   });
 
@@ -634,17 +677,20 @@ describe('Bookings (e2e)', () => {
         .expect(201);
 
       const payRes = await payAndConfirm(createRes.body.id, token);
+      await prisma.booking.update({ where: { id: createRes.body.id }, data: { checkInAt: new Date() } });
 
+      // M11: the property (not the guest) checks the guest in.
       await request(app.getHttpServer())
         .post(`/bookings/${createRes.body.id}/check-in`)
-        .set('Authorization', `Bearer ${token}`)
+        .set('Authorization', `Bearer ${await tokenFor(owner)}`)
         .send({ qrCode: payRes.body.qrCode })
         .expect(201);
 
-      // Push checkOutAt one minute into the past.
+      // M11: the desk handles overdue guests; the job only closes stays 12 h
+      // past check-out. Push checkOutAt 13 hours into the past.
       await prisma.booking.update({
         where: { id: createRes.body.id },
-        data: { checkOutAt: new Date(Date.now() - 60 * 1000) },
+        data: { checkOutAt: new Date(Date.now() - 13 * 60 * 60 * 1000) },
       });
 
       const processed = await bookingsService.runAutoCheckout(new Date());

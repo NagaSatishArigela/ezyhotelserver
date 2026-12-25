@@ -1,6 +1,8 @@
+import { DormitoryDetailsDto } from './accommodation.dto';
 import { ApiProperty } from '@nestjs/swagger';
 import { RoomTypeCategory } from '@prisma/client';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
+import { AMENITY_IDS, normalizeAmenity } from '../constants/amenity-catalog';
 import {
   ArrayMinSize,
   IsArray,
@@ -15,7 +17,8 @@ import {
   ValidateNested,
 } from 'class-validator';
 
-const MIN_BOOKING_HOURS_VALUES = ['1', '2', '3'] as const;
+// Hotel minimum stay: 1, 2 or 3 hours (M11). Older drafts store strings; numbers are accepted too.
+const MIN_BOOKING_HOURS_VALUES = ['1', '2', '3', 1, 2, 3] as const;
 const YES_NO_ON_REQUEST = ['yes', 'no', 'on_request'] as const;
 const ALCOHOL_ALLOWED_VALUES = ['yes', 'no', 'not_allowed'] as const;
 const SMOKING_ALLOWED_VALUES = ['yes', 'no', 'designated_area'] as const;
@@ -37,24 +40,33 @@ export class RoomTypeWizardDto {
   @Max(500)
   count: number;
 
-  @ApiProperty({ required: false })
+  // Rupees. Platform rate rules (hourly ₹100–₹5,000, full day ≥ 4× hourly)
+  // live in PlatformSettings and are checked by PropertiesService on save and
+  // at submit; these are sanity bounds only.
+  @ApiProperty({ required: false, description: 'Hourly rate in rupees' })
   @IsOptional()
-  @Min(100)
+  @Min(1)
   @Max(100000)
   hourlyRate?: number;
 
-  @ApiProperty({ required: false })
+  @ApiProperty({ required: false, description: 'Full-day price in rupees' })
   @IsOptional()
-  @Min(500)
-  @Max(500000)
+  @Min(1)
+  @Max(1000000)
   fulldayRate?: number;
 
   @ApiProperty({ required: false })
   @IsOptional()
   @IsInt()
   @Min(1)
-  @Max(20)
+  @Max(500)
   maxOccupancy?: number;
+
+  @ApiProperty({ required: false, type: DormitoryDetailsDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => DormitoryDetailsDto)
+  dormitory?: DormitoryDetailsDto;
 }
 
 /**
@@ -118,7 +130,7 @@ export class Step3RoomsPoliciesDto {
   @Type(() => RoomTypeWizardDto)
   rooms: RoomTypeWizardDto[];
 
-  @ApiProperty({ required: false, enum: MIN_BOOKING_HOURS_VALUES })
+  @ApiProperty({ required: false, enum: ['1', '2', '3'], description: 'Hotel minimum stay in hours (1, 2 or 3; empty = 3)' })
   @IsOptional()
   @IsIn(MIN_BOOKING_HOURS_VALUES)
   minBookingHours?: (typeof MIN_BOOKING_HOURS_VALUES)[number];
@@ -140,10 +152,14 @@ export class Step3RoomsPoliciesDto {
   @Max(5000)
   seatingCapacity?: number;
 
-  @ApiProperty({ type: [String] })
+  @ApiProperty({ enum: AMENITY_IDS, isArray: true })
+  @Transform(({ value }: { value: unknown }) => Array.isArray(value)
+    ? [...new Set(value.map(item => typeof item === 'string' ? normalizeAmenity(item) : item))]
+    : value)
   @IsArray()
   @ArrayMinSize(1, { message: 'Select at least one amenity' })
   @IsString({ each: true })
+  @IsIn(AMENITY_IDS, { each: true, message: 'Select a supported amenity' })
   amenities: string[];
 
   @ApiProperty({ type: HouseRulesDto })

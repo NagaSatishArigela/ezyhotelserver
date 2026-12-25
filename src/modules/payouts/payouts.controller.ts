@@ -15,13 +15,15 @@ export class PayoutsController {
 
   @ApiOperation({ summary: 'List payout history for the authenticated owner' })
   @Get()
-  list(@CurrentUser() user: JwtPayload, @Query() query: ListPayoutsQueryDto) {
+  async list(@CurrentUser() user: JwtPayload, @Query() query: ListPayoutsQueryDto) {
+    await this.payouts.assertPropertyOwner(user.id);
     return this.payouts.ownerListPayouts(user.id, query);
   }
 
   @ApiOperation({ summary: 'Payout batch detail with booking breakdown' })
   @Get(':batchId')
-  detail(@Param('batchId', ParseUUIDPipe) batchId: string, @CurrentUser() user: JwtPayload) {
+  async detail(@Param('batchId', ParseUUIDPipe) batchId: string, @CurrentUser() user: JwtPayload) {
+    await this.payouts.assertPropertyOwner(user.id);
     return this.payouts.ownerPayoutDetail(batchId, user.id);
   }
 }

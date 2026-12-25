@@ -1,5 +1,7 @@
+import { amenityAliases } from './constants/amenities';
 import { Injectable } from '@nestjs/common';
 import {
+  BookingStatus,
   ModerationAction,
   Prisma,
   Property,
@@ -7,23 +9,49 @@ import {
   PropertyPhoto,
   PropertyRole,
   PropertyStatus,
+  PropertyType,
   RoomType,
 } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { occupiedUntil } from '../bookings/capacity';
+import { CAPACITY_STATUSES, lockRoomType, withLockedTransaction } from '../bookings/bookings.repository';
 
 export type PublicPropertySort = 'relevance' | 'price_asc' | 'price_desc' | 'newest';
 
 export interface PublicPropertySearchParams {
   skip: number;
   take: number;
+  propertyType?: PropertyType;
   city?: string;
   q?: string;
   amenities?: string[];
   minPricePaise?: number;
   maxPricePaise?: number;
   availability?: { checkInAt: Date; checkOutAt: Date };
+  /** Only hotels whose minimum stay is at most this many hours (1 or 2). */
+  minHoursMax?: number;
   sort: PublicPropertySort;
 }
+
+/** Owner rate rules from PlatformSettings (plan §2): paise bounds + day/hourly ratio. */
+export interface RoomRateRules {
+  hourlyRateMinPaise: number;
+  hourlyRateMaxPaise: number;
+  dayToHourlyMinRatio: number;
+}
+
+export interface FutureBookingRow {
+  bookingRef: string;
+  checkInAt: Date;
+  checkOutAt: Date;
+  blockedUntil: Date;
+}
+
+export type RoomUpdateOutcome =
+  | { kind: 'updated'; room: RoomType }
+  | { kind: 'not_found' }
+  | { kind: 'below_out_of_order'; outOfOrderCount: number }
+  | { kind: 'clash'; peak: number; rows: FutureBookingRow[] };
 
 const ACTIVE_BOOKING_STATUSES = ['pending_payment', 'confirmed', 'checked_in'];
 
@@ -82,6 +110,71 @@ export class PropertiesRepository {
     return this.prisma.roomType.findUnique({ where: { id: roomId } });
   }
 
+  findRoomType(roomId: string, propertyId: string): Promise<RoomType | null> {
+    return this.prisma.roomType.findFirst({ where: { id: roomId, propertyId } });
+  }
+
+  /** Rate rules from the PlatformSettings singleton (upserting defaults on first read). */
+  async getRoomRateRules(): Promise<RoomRateRules> {
+    const s = await this.prisma.platformSettings.upsert({
+      where: { id: 'singleton' },
+      create: { id: 'singleton' },
+      update: {},
+    });
+    return {
+      hourlyRateMinPaise: s.hourlyRateMinPaise,
+      hourlyRateMaxPaise: s.hourlyRateMaxPaise,
+      dayToHourlyMinRatio: Number(s.dayToHourlyMinRatio),
+    };
+  }
+
+  /**
+   * Room edit with the room-count guard (plan §3.7, CTO P1 #10). Under the same
+   * per-room-type advisory lock the booking paths take (taken first, reads
+   * after, READ COMMITTED — see withLockedTransaction), so a booking can't slip
+   * in between the check and the update. When `newCount` lowers the count, every
+   * stay still holding a room from `now` on — pending/confirmed/in-house stays
+   * and completed stays inside their cleaning buffer — is loaded and
+   * `guard(rows, newCount − outOfOrder)` decides: return the clashing rows to
+   * refuse, or null.
+   */
+  async updateRoomTypeGuarded(
+    roomId: string,
+    propertyId: string,
+    data: Prisma.RoomTypeUpdateInput,
+    newCount: number | undefined,
+    now: Date,
+    guard: (rows: FutureBookingRow[], sellableAfter: number) => { peak: number; clashes: FutureBookingRow[] } | null,
+  ): Promise<RoomUpdateOutcome> {
+    return withLockedTransaction(this.prisma, async (tx) => {
+      await lockRoomType(tx, roomId);
+      const room = await tx.roomType.findFirst({ where: { id: roomId, propertyId } });
+      if (!room) return { kind: 'not_found' as const };
+      if (newCount !== undefined && newCount < room.count) {
+        if (newCount < room.outOfOrderCount) {
+          return { kind: 'below_out_of_order' as const, outOfOrderCount: room.outOfOrderCount };
+        }
+        const rows = await tx.booking.findMany({
+          where: {
+            roomTypeId: roomId,
+            status: { in: CAPACITY_STATUSES },
+            // Overdue in-house guests still occupy a room.
+            OR: [{ blockedUntil: { gt: now } }, { status: BookingStatus.checked_in }],
+          },
+          select: { bookingRef: true, checkInAt: true, checkOutAt: true, blockedUntil: true, status: true },
+          orderBy: { checkInAt: 'asc' },
+        });
+        const verdict = guard(
+          rows.map(({ status, ...r }) => ({ ...r, blockedUntil: occupiedUntil({ ...r, status }, now) })),
+          newCount - room.outOfOrderCount,
+        );
+        if (verdict) return { kind: 'clash' as const, peak: verdict.peak, rows: verdict.clashes };
+      }
+      const updated = await tx.roomType.update({ where: { id: roomId }, data });
+      return { kind: 'updated' as const, room: updated };
+    });
+  }
+
   findPhotos(propertyId: string): Promise<PropertyPhoto[]> {
     return this.prisma.propertyPhoto.findMany({ where: { propertyId } });
   }
@@ -119,8 +212,12 @@ export class PropertiesRepository {
       conditions.push(Prisma.sql`lower(p.city) = lower(${params.city})`);
     }
 
-    if (params.amenities && params.amenities.length > 0) {
-      conditions.push(Prisma.sql`p.amenities @> ${params.amenities}::text[]`);
+    if (params.propertyType) conditions.push(Prisma.sql`p.property_type::text = ${params.propertyType}`);
+    for (const amenity of params.amenities ?? []) {
+      conditions.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM unnest(p.amenities) AS entry(value)
+        WHERE lower(entry.value) = ANY(${amenityAliases(amenity)}::text[])
+      )`);
     }
 
     if (params.q) {
@@ -141,18 +238,40 @@ export class PropertiesRepository {
       conditions.push(Prisma.sql`r.min_hourly_rate_paise <= ${params.maxPricePaise}`);
     }
 
+    if (params.minHoursMax != null) {
+      conditions.push(Prisma.sql`COALESCE(p.min_booking_hours, 3) <= ${params.minHoursMax}`);
+    }
+
     if (params.availability) {
+      // M11: a room type is free when the PEAK number of stays in use inside
+      // [checkIn, checkOut + this property's cleaning buffer) is below its
+      // sellable count (count − out of order, 0 when paused). Stays block
+      // [check_in_at, blocked_until). Ends sort before starts at the same
+      // instant, so back-to-back stays don't overlap (matches capacity.ts).
       const { checkInAt, checkOutAt } = params.availability;
       conditions.push(Prisma.sql`EXISTS (
         SELECT 1 FROM properties.room_types rt
         WHERE rt.property_id = p.id
-        AND rt.count > (
-          SELECT COUNT(*)::int FROM bookings.bookings b
-          WHERE b.room_type_id = rt.id
-          AND b.status::text IN (${Prisma.join(ACTIVE_BOOKING_STATUSES)})
-          AND b.check_in_at < ${checkOutAt}
-          AND b.check_out_at > ${checkInAt}
-        )
+        AND (CASE WHEN rt.is_paused THEN 0 ELSE rt.count - rt.out_of_order_count END) > COALESCE((
+          SELECT MAX(s.running) FROM (
+            SELECT SUM(ev.delta) OVER (ORDER BY ev.at, ev.delta) AS running
+            FROM (
+              SELECT GREATEST(b.check_in_at, ${checkInAt}::timestamp) AS at, 1 AS delta
+              FROM bookings.bookings b
+              WHERE b.room_type_id = rt.id
+              AND b.status::text IN (${Prisma.join(ACTIVE_BOOKING_STATUSES)})
+              AND b.check_in_at < ${checkOutAt}::timestamp + make_interval(mins => p.cleaning_buffer_minutes)
+              AND b.blocked_until > ${checkInAt}::timestamp
+              UNION ALL
+              SELECT LEAST(b.blocked_until, ${checkOutAt}::timestamp + make_interval(mins => p.cleaning_buffer_minutes)) AS at, -1 AS delta
+              FROM bookings.bookings b
+              WHERE b.room_type_id = rt.id
+              AND b.status::text IN (${Prisma.join(ACTIVE_BOOKING_STATUSES)})
+              AND b.check_in_at < ${checkOutAt}::timestamp + make_interval(mins => p.cleaning_buffer_minutes)
+              AND b.blocked_until > ${checkInAt}::timestamp
+            ) ev
+          ) s
+        ), 0)
       )`);
     }
 
@@ -227,6 +346,16 @@ export class PropertiesRepository {
   // Cross-schema write (auth.user_property_roles): grants the draft creator
   // OWNER on their new property. No Prisma relation/FK - plain UUID columns,
   // same pattern as PropertyRoleGuard's existing cross-schema reads.
+  async approveWithOwner(propertyId: string, ownerId: string, adminId: string) {
+    return this.prisma.$transaction(async tx => {
+      const changed = await tx.property.updateMany({ where: { id: propertyId, status: PropertyStatus.pending_review }, data: { status: PropertyStatus.approved } });
+      if (!changed.count) return null;
+      await tx.userPropertyRole.upsert({ where: { userId_propertyId: { userId: ownerId, propertyId } }, create: { userId: ownerId, propertyId, role: PropertyRole.OWNER }, update: { role: PropertyRole.OWNER, hotelRoleId: null } });
+      await tx.propertyModerationLog.create({ data: { propertyId, adminId, action: ModerationAction.approved } });
+      return tx.property.findUniqueOrThrow({ where: { id: propertyId } });
+    });
+  }
+
   createOwnerRole(userId: string, propertyId: string): Promise<unknown> {
     return this.prisma.userPropertyRole.create({
       data: { userId, propertyId, role: PropertyRole.OWNER },

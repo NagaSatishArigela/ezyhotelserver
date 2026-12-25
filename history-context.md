@@ -1,4 +1,4 @@
-# quicknestserver — history & context
+# ezyhotelsserver — history & context
 
 > Handoff doc for developers picking up this repo. Complements `CLAUDE.md`
 > (coding rules) and `README.md` (usage). Last updated: 2026-08.
@@ -19,9 +19,9 @@ Runs on **port 4000**.
 
 | Repo | Role | Port | Stack |
 |------|------|------|-------|
-| **quicknestserver** (this) | Backend API + DB | 4000 | NestJS + Prisma + Postgres + Redis |
-| quicknestweb | Public storefront (guests) | 3001 | Next.js 16 |
-| quicknestportal | Owner / Admin / Support portal | 3000 | Vite + React |
+| **ezyhotelsserver** (this) | Backend API + DB | 4000 | NestJS + Prisma + Postgres + Redis |
+| ezyhotelsweb | Public storefront (guests) | 3001 | Next.js 16 |
+| ezyhotelsportal | Owner / Admin / Support portal | 3000 | Vite + React |
 
 The portal proxies API calls to `:4000`; the storefront calls `:4000` directly.
 **Contract source of truth is this server** — the onboarding wizard contract is
@@ -95,7 +95,7 @@ unrelated OTP-dev-logging test; e2e: 41/41 green against a real test DB):
 **Prerequisites:** Docker Desktop, Node 20.
 
 ```bash
-# 1. Start Postgres (host :5433) + Redis (:6379). Creates quicknest + quicknest_test.
+# 1. Start Postgres (host :5433) + Redis (:6379). Creates ezyhotels + ezyhotels_test.
 docker compose up -d
 
 # 2. Env — copy the template and fill in the secret placeholders.
@@ -124,17 +124,22 @@ npm test                          # unit (jest)
 npm run test:e2e                  # e2e (needs docker compose up + prisma:migrate:test)
 ```
 
-**Demo accounts** (created by `prisma:seed`; passwords overridable via
-`SEED_ADMIN_PASSWORD` / `SEED_OWNER_PASSWORD` / `SEED_SUPPORT_PASSWORD`):
+**Demo accounts** (created by `prisma:seed`): passwords are set via SEED_*
+env vars — `SEED_ADMIN_PASSWORD` (super admin + admin), `SEED_OWNER_PASSWORD`,
+`SEED_SUPPORT_PASSWORD`; `seed-demo-guest.ts` needs `SEED_GUEST_PASSWORD` and
+`seed-demo-property.ts` needs `SEED_DEMO_OWNER_PASSWORD`. There are no built-in
+defaults (each must be 10+ characters with letters and digits).
 
-| Role | Email | Default password |
-|------|-------|------------------|
-| Super Admin | superadmin@ezyhotels.com | Admin@123! |
-| Admin | admin@ezyhotels.com | Admin@123! |
-| Owner | owner@ezyhotels.com | Owner@123! |
-| Support | support@ezyhotels.com | Support@123! |
+| Role | Email | Password |
+|------|-------|----------|
+| Super Admin | superadmin@ezyhotels.com | set via SEED_* env vars |
+| Admin | admin@ezyhotels.com | set via SEED_* env vars |
+| Owner | owner@ezyhotels.com | set via SEED_* env vars |
+| Support | support@ezyhotels.com | set via SEED_* env vars |
 
-The seed refuses to run in production unless `ALLOW_PROD_SEED=true`.
+Every seed script refuses to run when `NODE_ENV=production` (no override).
+Older revisions of this file and of the seeds contained literal demo
+passwords: rotate any account that ever used them.
 
 ## Gotchas / watch-outs
 
@@ -163,6 +168,6 @@ The seed refuses to run in production unless `ALLOW_PROD_SEED=true`.
 
 ## Related
 
-- Storefront: `quicknestweb/history-context.md`
-- Portal: `quicknestportal/history-context.md`
+- Storefront: `ezyhotelsweb/history-context.md`
+- Portal: `ezyhotelsportal/history-context.md`
 - Onboarding contract: `docs/onboarding-contract.md`

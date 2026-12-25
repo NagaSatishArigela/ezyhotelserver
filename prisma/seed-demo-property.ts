@@ -4,17 +4,21 @@
 // existing demo property instead of duplicating it.
 import { PrismaClient, PropertyStatus, BookingPolicy, PropertyType, PropertyCategory, RoomTypeCategory, GlobalRole, PropertyRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { assertNotProduction, requiredSeedPassword } from '../src/common/seed/seed-guard';
 
 const prisma = new PrismaClient();
 
 const DEMO_OWNER_EMAIL = 'demo.owner@payperhour.test';
-const DEMO_OWNER_PHONE = '9000000001';
+// Not 9000000001..9000000004: prisma/seed.ts uses those (phone is unique → P2002).
+const DEMO_OWNER_PHONE = '9000000101';
 const DEMO_PROPERTY_NAME = 'EzyHotels Demo Suites';
 const DEMO_IMAGE_URL =
   'https://lh3.googleusercontent.com/aida-public/AB6AXuAK_Z8mLWjt3mB3skilQAkh2hHch24oMfSC9qLhKur_B0cr0kPZ8VEFEqUAIZBdW-TJLhKwOEinReCanobERH_Ya_HFbagphE-ReqMNvTyooYTwmRRkjAnDrYqGHNMntSZU8qYh1xW9Mjpc86OKhk2guNDILjYizAgnmGOl0UqmUS8sB6m4n0v7SCocP9AawY_anHq0IzfTvcEO0JXnGvD5ZNN_Vx7i8nFoWB7Wyka8atYQqCqpQBu9nP_siTIbBGTIxeacSn-ICqwX';
 
 async function main() {
-  const passwordHash = await bcrypt.hash('Demo@12345', 12);
+  // Security review H4: never in production; the password comes from the env.
+  assertNotProduction('prisma/seed-demo-property.ts');
+  const passwordHash = await bcrypt.hash(requiredSeedPassword('SEED_DEMO_OWNER_PASSWORD'), 12);
 
   const owner = await prisma.user.upsert({
     where: { email: DEMO_OWNER_EMAIL },

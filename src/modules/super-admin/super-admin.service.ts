@@ -1,3 +1,5 @@
+import { PrismaService } from '../database/prisma.service';
+import { DirectoryQueryDto, UpdatePlatformUserDto } from './dto/directory.dto';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { GlobalRole, PlatformSettings, User, UserStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
@@ -8,7 +10,40 @@ import { AdminListResult, PlatformStats, SuperAdminRepository } from './super-ad
 
 @Injectable()
 export class SuperAdminService {
-  constructor(private readonly repo: SuperAdminRepository) {}
+  constructor(private readonly repo: SuperAdminRepository, private readonly prisma: PrismaService) {}
+
+  async users(query: DirectoryQueryDto) {
+    const where = { ...(query.globalRole ? { globalRole: query.globalRole } : {}), ...(query.q ? { OR: ['name', 'email', 'phone'].map(field => ({ [field]: { contains: query.q, mode: 'insensitive' as const } })) } : {}) };
+    const [items, total] = await this.prisma.$transaction([
+      this.prisma.user.findMany({ where, select: { id: true, name: true, email: true, phone: true, globalRole: true, status: true, createdAt: true, propertyRoles: { select: { propertyId: true, role: true } } }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit }),
+      this.prisma.user.count({ where }),
+    ]);
+    return { items, total, page: query.page, limit: query.limit };
+  }
+  async updateUser(id: string, callerId: string, dto: UpdatePlatformUserDto) {
+    if (id === callerId) throw new ForbiddenException('Cannot change your own platform role or status');
+    const user = await this.prisma.user.findUnique({ where: { id } });
+    if (!user) throw new NotFoundException('User not found');
+    const updated = await this.prisma.$transaction(async tx => {
+      const result = await tx.user.update({ where: { id }, data: dto, select: { id: true, name: true, email: true, phone: true, globalRole: true, status: true } });
+      await tx.session.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
+      return result;
+    });
+    return updated;
+  }
+  async properties(query: DirectoryQueryDto) {
+    const where = query.q ? { OR: [{ name: { contains: query.q, mode: 'insensitive' as const } }, { city: { contains: query.q, mode: 'insensitive' as const } }] } : {};
+    const [properties, total] = await this.prisma.$transaction([
+      this.prisma.property.findMany({ where, select: { id: true, name: true, city: true, ownerId: true, status: true, isActive: true }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit }), this.prisma.property.count({ where }),
+    ]);
+    const owners = await this.prisma.user.findMany({ where: { id: { in: properties.map(p => p.ownerId) } }, select: { id: true, name: true, email: true } });
+    return { items: properties.map(p => ({ ...p, owner: owners.find(o => o.id === p.ownerId) })), total, page: query.page, limit: query.limit };
+  }
+  async suspendHotel(id: string, suspended: boolean) {
+    const result = await this.prisma.property.updateMany({ where: { id, status: suspended ? 'approved' : 'suspended' }, data: { status: suspended ? 'suspended' : 'approved' } });
+    if (!result.count) throw new ConflictException('Only approved hotels can be suspended; only suspended hotels can be restored');
+    return { success: true };
+  }
 
   getStats(): Promise<PlatformStats> {
     return this.repo.getStats();
@@ -72,7 +107,27 @@ export class SuperAdminService {
     return this.repo.getSettings();
   }
 
-  updateSettings(dto: UpdateSettingsDto, callerId: string): Promise<PlatformSettings> {
+  /**
+   * Cross-field rules are checked against the values that will be saved
+   * (the update merged over the current settings): hourly min ≤ max and the
+   * low GST rate ≤ the high one.
+   */
+  async updateSettings(dto: UpdateSettingsDto, callerId: string): Promise<PlatformSettings> {
+    const touchesRates = dto.hourlyRateMinPaise !== undefined || dto.hourlyRateMaxPaise !== undefined;
+    const touchesGst = dto.gstLowPct !== undefined || dto.gstHighPct !== undefined;
+    if (touchesRates || touchesGst) {
+      const current = await this.repo.getSettings();
+      const min = dto.hourlyRateMinPaise ?? current.hourlyRateMinPaise;
+      const max = dto.hourlyRateMaxPaise ?? current.hourlyRateMaxPaise;
+      if (min > max) {
+        throw new BadRequestException('hourlyRateMinPaise cannot be more than hourlyRateMaxPaise.');
+      }
+      const low = dto.gstLowPct ?? Number(current.gstLowPct);
+      const high = dto.gstHighPct ?? Number(current.gstHighPct);
+      if (low > high) {
+        throw new BadRequestException('gstLowPct cannot be more than gstHighPct.');
+      }
+    }
     return this.repo.updateSettings({
       ...dto,
       updatedBy: callerId,

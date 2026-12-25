@@ -40,7 +40,7 @@ describe(OtpDeliveryService.name, () => {
       },
       body: JSON.stringify({
         to: '+919876543210',
-        message: 'Your QuickNest verification OTP is 123456. It expires in 5 minutes.',
+        message: 'Your EzyHotels verification OTP is 123456. It expires in 5 minutes.',
       }),
     });
   });
@@ -55,6 +55,16 @@ describe(OtpDeliveryService.name, () => {
     expect(Logger.prototype.warn).toHaveBeenCalledWith(
       'Development OTP fallback for 98******10: ******56',
     );
+  });
+
+  it('logs the full OTP only for automated tests (NODE_ENV=test)', async () => {
+    config.get.mockImplementation((key: string) => {
+      if (key === 'NODE_ENV') return 'test';
+      return null;
+    });
+
+    await expect(service.send('9876543210', '123456')).resolves.toBeUndefined();
+    expect(Logger.prototype.warn).toHaveBeenCalledWith('[DEV] OTP for 98******10: 123456');
   });
 
   it('throws if generic SMS gateway response is not ok', async () => {

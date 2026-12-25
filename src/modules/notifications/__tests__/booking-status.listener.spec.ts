@@ -69,6 +69,30 @@ describe(BookingStatusListener.name, () => {
     });
   });
 
+  describe('walk-in bookings (no guest account)', () => {
+    it('still notifies the owner but sends no guest email', async () => {
+      listener.onModuleInit();
+      const handler = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_CONFIRMED)?.[1];
+
+      await handler({
+        bookingId: 'booking-2',
+        bookingRef: 'PPH-B-00002',
+        hotelId: 'prop-1',
+        ownerId: 'owner-1',
+        roomId: 'room-1',
+        guestUserId: null,
+        bookingType: 'hourly',
+        checkIn: '2026-06-15T10:00:00.000Z',
+        checkOut: '2026-06-15T13:00:00.000Z',
+        amountPaise: 100000,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(repo.create).toHaveBeenCalled();
+      expect(events.emit).not.toHaveBeenCalledWith(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, expect.anything());
+    });
+  });
+
   describe('booking.cancelled', () => {
     it('creates an owner notification with the reason and requests guest email delivery with the refund amount', async () => {
       listener.onModuleInit();
@@ -231,6 +255,41 @@ describe(BookingStatusListener.name, () => {
           data: expect.objectContaining({ amountPaise: 50000, isPartial: true }),
         }),
       );
+    });
+  });
+
+  describe('times in owner notifications are IST', () => {
+    it('confirmed and extended texts say the IST time, not the server time zone', async () => {
+      listener.onModuleInit();
+      const confirmed = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_CONFIRMED)?.[1];
+      await confirmed({ bookingId: 'b', bookingRef: 'R1', hotelId: 'p', ownerId: 'o', roomId: 'r', guestUserId: null, bookingType: 'hourly', checkIn: '2026-12-25T14:00:00.000Z', checkOut: '2026-12-25T17:00:00.000Z', amountPaise: 1 });
+      expect(repo.create.mock.calls.at(-1)[0].body).toMatch(/25 Dec 2026, 7:30\s?pm IST/i);
+      const extended = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_EXTENDED)?.[1];
+      await extended({ bookingId: 'b', bookingRef: 'R1', hotelId: 'p', ownerId: 'o', guestUserId: null, newCheckOutAt: '2026-12-25T20:00:00.000Z', extensionAmountPaise: 1 });
+      expect(repo.create.mock.calls.at(-1)[0].body).toMatch(/26 Dec 2026, 1:30\s?am IST/i);
+    });
+  });
+
+  describe('booking.refunded from a cancellation (H2)', () => {
+    it('always tells the owner who refunded; no second email to the guest', async () => {
+      listener.onModuleInit();
+      const handler = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_REFUNDED)?.[1];
+      await handler({
+        bookingId: 'booking-1',
+        bookingRef: 'PPH-B-00001',
+        hotelId: 'prop-1',
+        ownerId: 'owner-1',
+        guestUserId: 'guest-1',
+        amountPaise: 63000,
+        isPartial: false,
+        reason: 'Water leak',
+        refundedBy: 'Manoj (manager)',
+        notifyGuest: false,
+      });
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ ownerId: 'owner-1', title: 'Refund issued', body: expect.stringContaining('by Manoj (manager)') }),
+      );
+      expect(events.emit).not.toHaveBeenCalledWith(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, expect.anything());
     });
   });
 

@@ -31,6 +31,16 @@ function buildSettings(overrides: Partial<PlatformSettings> = {}): PlatformSetti
     minBookingHours: 1,
     maxBookingHours: 24,
     cancellationWindowHours: 24,
+    maxStayDays: 7,
+    hourlyRateMinPaise: 10000,
+    hourlyRateMaxPaise: 500000,
+    dayToHourlyMinRatio: new Decimal('4.00'),
+    shortStayHoldMinutes: 10,
+    gstThresholdPaise: 750000,
+    gstLowPct: new Decimal('5.00'),
+    gstHighPct: new Decimal('18.00'),
+    gstHourlyBasis: 'room_day_price',
+    walkInCommissionPct: new Decimal('0.00'),
     updatedAt: now,
     updatedBy: null,
     ...overrides,
@@ -70,7 +80,7 @@ describe(SuperAdminService.name, () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    service = new SuperAdminService(repo as never);
+    service = new SuperAdminService(repo as never, {} as never);
   });
 
   // ── stats ──────────────────────────────────────────────────────────────────
@@ -122,7 +132,7 @@ describe(SuperAdminService.name, () => {
 
     it('throws BadRequestException when email is missing (BS-02: email required for admin accounts)', async () => {
       await expect(
-        service.createAdmin({ name: 'Admin', phone: '9000000002' }),
+        service.createAdmin({ name: 'Admin', phone: '9000000002', email: '' }),
       ).rejects.toThrow(BadRequestException);
     });
 
@@ -214,6 +224,41 @@ describe(SuperAdminService.name, () => {
         expect.objectContaining({ commissionPct: 18, updatedBy: CALLER_ID }),
       );
       expect(result.updatedBy).toBe(CALLER_ID);
+    });
+
+    it('passes the M11 pricing fields through', async () => {
+      repo.updateSettings.mockResolvedValue(buildSettings({ maxStayDays: 5 }));
+
+      await service.updateSettings(
+        { maxStayDays: 5, shortStayHoldMinutes: 15, gstHourlyBasis: 'charged_amount', walkInCommissionPct: 2 },
+        CALLER_ID,
+      );
+
+      expect(repo.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          maxStayDays: 5,
+          shortStayHoldMinutes: 15,
+          gstHourlyBasis: 'charged_amount',
+          walkInCommissionPct: 2,
+          updatedBy: CALLER_ID,
+        }),
+      );
+    });
+
+    it('rejects an hourly minimum above the saved maximum', async () => {
+      repo.getSettings.mockResolvedValue(buildSettings());
+
+      await expect(service.updateSettings({ hourlyRateMinPaise: 600000 }, CALLER_ID)).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(repo.updateSettings).not.toHaveBeenCalled();
+    });
+
+    it('rejects a low GST rate above the high one', async () => {
+      repo.getSettings.mockResolvedValue(buildSettings());
+
+      await expect(service.updateSettings({ gstLowPct: 20 }, CALLER_ID)).rejects.toThrow(BadRequestException);
+      expect(repo.updateSettings).not.toHaveBeenCalled();
     });
 
     it('passes partial fields without overriding unset ones', async () => {

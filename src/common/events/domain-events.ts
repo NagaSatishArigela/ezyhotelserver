@@ -118,7 +118,8 @@ export interface BookingCreatedPayload {
   hotelId: string;
   ownerId: string;
   roomId: string;
-  guestUserId: string;
+  /** Null for walk-in guests booked at the desk without an app account (M11). */
+  guestUserId: string | null;
   bookingType: 'hourly' | 'fullday';
   checkIn: string; // ISO timestamp
   checkOut: string; // ISO timestamp
@@ -130,7 +131,8 @@ export interface BookingCancelledPayload {
   bookingRef: string;
   hotelId: string;
   ownerId: string;
-  guestUserId: string;
+  /** Null for walk-in guests booked at the desk without an app account (M11). */
+  guestUserId: string | null;
   reason: string;
   refundAmountPaise?: number;
 }
@@ -141,7 +143,8 @@ export interface BookingCheckInOutPayload {
   hotelId: string;
   ownerId: string;
   roomId: string;
-  guestUserId: string;
+  /** Null for walk-in guests booked at the desk without an app account (M11). */
+  guestUserId: string | null;
   at: string; // ISO timestamp
 }
 
@@ -150,7 +153,8 @@ export interface BookingVoidedPayload {
   bookingRef: string;
   hotelId: string;
   ownerId: string;
-  guestUserId: string;
+  /** Null for walk-in guests booked at the desk without an app account (M11). */
+  guestUserId: string | null;
   voidedBy: string;
   reason: string;
   refundAmountPaise: number;
@@ -161,10 +165,21 @@ export interface BookingRefundedPayload {
   bookingRef: string;
   hotelId: string;
   ownerId: string;
-  guestUserId: string;
+  /** Null for walk-in guests booked at the desk without an app account (M11). */
+  guestUserId: string | null;
   amountPaise: number;
   isPartial: boolean;
   reason: string;
+  /**
+   * Who gave the refund, for the owner's notification ("Manoj (manager)").
+   * Every refund notifies the owner (security review H2).
+   */
+  refundedBy?: string;
+  /**
+   * Email the guest too (default true). False when the refund is part of a
+   * cancellation whose own email already states the refund.
+   */
+  notifyGuest?: boolean;
 }
 
 export interface BookingExtendedPayload {
@@ -172,7 +187,8 @@ export interface BookingExtendedPayload {
   bookingRef: string;
   hotelId: string;
   ownerId: string;
-  guestUserId: string;
+  /** Null for walk-in guests booked at the desk without an app account (M11). */
+  guestUserId: string | null;
   newCheckOutAt: string; // ISO timestamp
   extensionAmountPaise: number;
 }

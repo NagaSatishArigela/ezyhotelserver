@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsISO8601, IsOptional, IsPositive, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsPositive, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 const VOID_REASONS = ['fraud', 'emergency', 'duplicate', 'hotel_request', 'other'] as const;
 const ADMIN_CANCEL_REASONS = ['guest_request', 'hotel_request', 'admin_decision', 'system_error'] as const;
@@ -60,17 +60,28 @@ export class ForceCheckoutBookingDto {
   reasonText: string;
 }
 
-/** POST /admin/bookings/:id/extend (M5 spec §3.5). */
-export class ExtendBookingDto {
-  @ApiProperty({ description: 'New check-out timestamp (ISO 8601)' })
-  @IsISO8601()
-  newCheckOutAt: string;
-
-  @ApiProperty({ description: 'Extension surcharge, in paise' })
+/** POST /admin/bookings/:id/extend/quote `{ hours }`. */
+export class AdminExtendQuoteDto {
+  @ApiProperty({ description: 'Extra whole hours', minimum: 1, maximum: 168 })
   @Type(() => Number)
   @IsInt()
-  @IsPositive()
-  extensionAmountPaise: number;
+  @Min(1)
+  @Max(168)
+  hours: number;
+}
+
+/**
+ * POST /admin/bookings/:id/extend `{ hours, reasonText }` (M5 spec §3.5, M11b).
+ * The server prices the extra hours (per-hour with the full-day cap at the
+ * booking's snapshot rates). Admin extensions take no payment: the amount is
+ * recorded as due (amountDuePaise on desk views) until the desk collects it.
+ */
+export class ExtendBookingDto extends AdminExtendQuoteDto {
+  @ApiProperty({ description: 'Why the admin is extending this stay (audit trail)', minLength: 5 })
+  @IsString()
+  @MinLength(5)
+  @MaxLength(200)
+  reasonText: string;
 }
 
 /** POST /admin/bookings/:id/flag (M5 spec §3.5). */

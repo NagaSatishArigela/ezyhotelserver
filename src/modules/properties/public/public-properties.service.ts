@@ -3,16 +3,50 @@ import {
   BookingPolicy,
   BookingType,
   Property,
+  Prisma,
   PropertyCategory,
   PropertyPhoto,
   PropertyType,
   RoomType,
   RoomTypeCategory,
 } from '@prisma/client';
+// Pure pricing rules shared with the bookings module (no Nest/Prisma inside).
+import { PricingError, priceForHours } from '../../bookings/pricing/pricing';
 import { PropertiesRepository } from '../properties.repository';
 import { ListPublicPropertiesQueryDto } from './dto/list-public-properties-query.dto';
 
 const FULLDAY_DURATION_HOURS = 24;
+const DEFAULT_MIN_BOOKING_HOURS = 3;
+
+/**
+ * "From ₹X for N hours": the cheapest capped base price (before GST) across
+ * the room types for the hotel's minimum stay. Full-day-only rooms (no hourly
+ * rate) or a full-day policy price 24 h. Paused / fully out-of-order room
+ * types are skipped.
+ */
+export function fromPrice(
+  property: Pick<Property, 'minBookingHours' | 'bookingPolicy'>,
+  roomTypes: Array<Pick<RoomType, 'hourlyRatePaise' | 'fulldayRatePaise' | 'count' | 'outOfOrderCount' | 'isPaused'>>,
+): { fromPricePaise: number | null; fromHours: number | null } {
+  const minHours =
+    property.bookingPolicy === BookingPolicy.fullday
+      ? FULLDAY_DURATION_HOURS
+      : property.minBookingHours ?? DEFAULT_MIN_BOOKING_HOURS;
+  let best: { paise: number; hours: number } | null = null;
+  for (const room of roomTypes) {
+    if (room.isPaused || room.count - (room.outOfOrderCount ?? 0) <= 0) continue;
+    const hours = room.hourlyRatePaise == null ? FULLDAY_DURATION_HOURS : minHours;
+    try {
+      const paise = priceForHours(room, hours).basePaise;
+      if (best == null || paise < best.paise || (paise === best.paise && hours < best.hours)) {
+        best = { paise, hours };
+      }
+    } catch (err) {
+      if (!(err instanceof PricingError)) throw err;
+    }
+  }
+  return { fromPricePaise: best?.paise ?? null, fromHours: best?.hours ?? null };
+}
 
 export interface PublicPropertySummary {
   id: string;
@@ -25,12 +59,19 @@ export interface PublicPropertySummary {
   bookingPolicy: BookingPolicy | null;
   amenities: string[];
   minBookingHours: number | null;
+  /** Hotel minimum stay in hours (empty minBookingHours = 3). */
+  minStayHours: number;
   primaryImageUrl: string | null;
   startingHourlyRatePaise: number | null;
   startingFulldayRatePaise: number | null;
+  /** "From ₹X for N hours" — base price before GST, capped at the full-day price. */
+  fromPricePaise: number | null;
+  fromHours: number | null;
+  nightDesk: boolean;
 }
 
 export interface PublicRoomTypeView {
+  dormitory: Prisma.JsonValue | null;
   id: string;
   type: RoomTypeCategory;
   count: number;
@@ -46,6 +87,8 @@ export interface PublicPhotoView {
 }
 
 export interface PublicPropertyDetail extends PublicPropertySummary {
+  otherAccommodation: Prisma.JsonValue | null;
+  propertyDetails?: Record<string, unknown> | null;
   addressLine1: string | null;
   addressLine2: string | null;
   state: string | null;
@@ -97,11 +140,13 @@ export class PublicPropertiesService {
       skip: (page - 1) * limit,
       take: limit,
       city: query.city,
+      propertyType: query.propertyType,
       q: query.q?.trim() || undefined,
       amenities,
       minPricePaise: query.minPrice,
       maxPricePaise: query.maxPrice,
       availability,
+      minHoursMax: query.minHoursMax,
       sort,
     });
 
@@ -146,6 +191,8 @@ export class PublicPropertiesService {
 
     return {
       ...this.toSummary(property, roomTypes, primaryPhoto),
+      otherAccommodation: property.otherAccommodation ?? null,
+      propertyDetails: property.propertyDetails as Record<string, unknown> | null,
       addressLine1: property.addressLine1,
       addressLine2: property.addressLine2,
       state: property.state,
@@ -162,6 +209,7 @@ export class PublicPropertiesService {
         hourlyRatePaise: room.hourlyRatePaise,
         fulldayRatePaise: room.fulldayRatePaise,
         maxOccupancy: room.maxOccupancy,
+        dormitory: room.dormitory ?? null,
       })),
       photos: photos.map((photo) => ({
         url: photo.url,
@@ -194,9 +242,12 @@ export class PublicPropertiesService {
       bookingPolicy: property.bookingPolicy,
       amenities: property.amenities,
       minBookingHours: property.minBookingHours,
+      minStayHours: property.minBookingHours ?? DEFAULT_MIN_BOOKING_HOURS,
       primaryImageUrl: primaryPhoto?.url ?? null,
       startingHourlyRatePaise: hourlyRates.length > 0 ? Math.min(...hourlyRates) : null,
       startingFulldayRatePaise: fulldayRates.length > 0 ? Math.min(...fulldayRates) : null,
+      ...fromPrice(property, roomTypes),
+      nightDesk: property.nightDesk,
     };
   }
 

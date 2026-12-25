@@ -14,7 +14,7 @@ const now = new Date('2026-04-26T00:00:00.000Z');
 const activeUser: User = {
   id: '0bb3c81a-cb04-42a9-9414-7f362a5bb143',
   phone: '9876543210',
-  email: 'guest@quicknest.in',
+  email: 'guest@ezyhotels.in',
   name: null,
   passwordHash: '$2b$12$password',
   globalRole: GlobalRole.USER,
@@ -49,6 +49,8 @@ describe(AuthService.name, () => {
     findByEmail: jest.fn(),
     findById: jest.fn(),
     create: jest.fn(),
+    createWithinTransaction: jest.fn(),
+    listPropertiesForUser: jest.fn(),
     createSession: jest.fn(),
     findSessionById: jest.fn(),
     rotateSessionRefreshToken: jest.fn(),
@@ -125,15 +127,15 @@ describe(AuthService.name, () => {
 
     const result = await service.register({
       verificationToken: 'token-123',
-      email: 'guest@quicknest.in',
-      password: 'QuickNest@123',
+      email: 'guest@ezyhotels.in',
+      password: 'EzyHotels@123',
     });
 
     expect(otp.consumeVerificationToken).toHaveBeenCalledWith('token-123');
     expect(users.create).toHaveBeenCalledWith(
       expect.objectContaining({
         phone: '9876543210',
-        email: 'guest@quicknest.in',
+        email: 'guest@ezyhotels.in',
         passwordHash: 'password-hash',
         globalRole: GlobalRole.USER,
       }),
@@ -156,8 +158,8 @@ describe(AuthService.name, () => {
     await expect(
       service.register({
         verificationToken: 'token-123',
-        email: 'guest@quicknest.in',
-        password: 'QuickNest@123',
+        email: 'guest@ezyhotels.in',
+        password: 'EzyHotels@123',
       }),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(otp.consumeVerificationToken).toHaveBeenCalledWith('token-123');
@@ -171,8 +173,8 @@ describe(AuthService.name, () => {
     await expect(
       service.register({
         verificationToken: 'token-123',
-        email: 'guest@quicknest.in',
-        password: 'QuickNest@123',
+        email: 'guest@ezyhotels.in',
+        password: 'EzyHotels@123',
       }),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(otp.consumeVerificationToken).toHaveBeenCalledWith('token-123');
@@ -216,7 +218,7 @@ describe(AuthService.name, () => {
   it('returns registration required for new Firebase phone auth', async () => {
     firebase.verifyIdToken.mockResolvedValue({
       phone_number: '9876543210',
-      email: 'guest@quicknest.in',
+      email: 'guest@ezyhotels.in',
     });
     users.findByPhone.mockResolvedValue(null);
     otp.createVerificationToken.mockResolvedValue('firebase-token-123');
@@ -285,10 +287,11 @@ describe(AuthService.name, () => {
       activeSession.id,
       activeSession.refreshTokenHash,
       'hashed-refresh-token',
+      expect.any(Date),
     );
   });
 
-  it('does not extend session expiry when rotating refresh tokens', async () => {
+  it('extends session expiry when rotating refresh tokens', async () => {
     tokens.verifyRefreshToken.mockResolvedValue({
       id: activeUser.id,
       sessionId: activeSession.id,
@@ -303,14 +306,7 @@ describe(AuthService.name, () => {
       activeSession.id,
       activeSession.refreshTokenHash,
       'hashed-refresh-token',
-    );
-    // expiresAt must remain unchanged - rotation only swaps the hash, it
-    // does not extend the session's lifetime (fixed-window expiry).
-    expect(users.rotateSessionRefreshToken).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ expiresAt: expect.anything() }),
+      new Date('2026-05-03T00:00:00.000Z'),
     );
   });
 
@@ -323,11 +319,11 @@ describe(AuthService.name, () => {
       .mockResolvedValueOnce(secondSession);
 
     await service.login(
-      { email: activeUser.email, password: 'QuickNest@123' },
+      { email: activeUser.email, password: 'EzyHotels@123' },
       { device: 'device-a', ip: '127.0.0.1' },
     );
     await service.login(
-      { email: activeUser.email, password: 'QuickNest@123' },
+      { email: activeUser.email, password: 'EzyHotels@123' },
       { device: 'device-b', ip: '127.0.0.2' },
     );
 
@@ -353,7 +349,7 @@ describe(AuthService.name, () => {
     users.findByEmail.mockResolvedValue(activeUser);
     redisClient.get.mockResolvedValue('2'); // 2 previous failures, not yet locked
 
-    await service.login({ email: activeUser.email, password: 'QuickNest@123' });
+    await service.login({ email: activeUser.email, password: 'EzyHotels@123' });
 
     expect(redisClient.del).toHaveBeenCalledWith(`login:fail:${activeUser.id}`);
   });
@@ -442,5 +438,58 @@ describe(AuthService.name, () => {
       service.logout({ refreshToken: 'valid-refresh-token' }),
     ).resolves.toEqual({ message: 'Logged out successfully' });
     expect(users.revokeSession).not.toHaveBeenCalled();
+  });
+
+  it('includes the properties the user can work on in the profile', async () => {
+    users.findById.mockResolvedValue(activeUser);
+    const properties = [
+      { id: 'p-1', name: 'Sea View', city: 'Vizag', status: 'approved', role: 'MANAGER', submissionRef: 'EZY-1', isActive: true },
+    ];
+    users.listPropertiesForUser.mockResolvedValue(properties);
+
+    await expect(service.getProfile({ id: activeUser.id, globalRole: GlobalRole.USER })).resolves.toEqual({
+      id: activeUser.id,
+      phone: activeUser.phone,
+      email: activeUser.email,
+      name: null,
+      globalRole: GlobalRole.USER,
+      properties,
+    });
+    expect(users.listPropertiesForUser).toHaveBeenCalledWith(activeUser.id);
+  });
+
+  it('runs the extra step in the user-create transaction for invite registration', async () => {
+    users.findByPhone.mockResolvedValue(null);
+    users.findByEmail.mockResolvedValue(null);
+    users.createWithinTransaction.mockResolvedValue({ ...activeUser, name: 'Ravi' });
+    const hook = jest.fn();
+
+    const result = await service.registerVerifiedUser(
+      { phone: '9876543210', email: 'guest@quicknest.in', password: 'QuickNest@123', name: 'Ravi' },
+      undefined,
+      hook,
+    );
+
+    expect(users.create).not.toHaveBeenCalled();
+    expect(users.createWithinTransaction).toHaveBeenCalledWith(
+      expect.objectContaining({ phone: '9876543210', name: 'Ravi', globalRole: GlobalRole.USER }),
+      hook,
+    );
+    expect(result.user).not.toHaveProperty('passwordHash');
+    expect(result.tokens.accessToken).toBe('access-token');
+  });
+
+  it('rejects an existing phone before creating an invite account', async () => {
+    users.findByPhone.mockResolvedValue(activeUser);
+    users.findByEmail.mockResolvedValue(null);
+
+    await expect(
+      service.registerVerifiedUser(
+        { phone: activeUser.phone, email: 'new@quicknest.in', password: 'QuickNest@123' },
+        undefined,
+        jest.fn(),
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(users.createWithinTransaction).not.toHaveBeenCalled();
   });
 });

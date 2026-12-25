@@ -3,14 +3,32 @@ import {
   Booking,
   BookingAdminAction,
   BookingAdminActionType,
+  BookingPolicy,
   BookingStatus,
   BookingType,
+  ExtensionActor,
   PaymentStatus,
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../../common/events/domain-events';
 import { TypedEventEmitter } from '../../../common/events/typed-event-emitter.service';
-import { BookingsRepository } from '../bookings.repository';
+import { istDateTimeLabel } from '../../../common/time/ist';
+import {
+  BUSY_TRY_AGAIN_MESSAGE,
+  BookingConflictError,
+  BookingsRepository,
+  SlotUnavailableError,
+  StaleBookingError,
+  TransactionBusyError,
+  blockedIntervals,
+} from '../bookings.repository';
+import { PrismaService } from '../../database/prisma.service';
+import { LedgerService } from '../../finance/ledger.service';
+import { postOnlineRefund } from '../../finance/refund-legs';
+import { alreadyChargedBase, extensionRates } from '../extension-pricing';
 import { calculateBookingRefund } from '../bookings.service';
+import { peakConcurrent, sellableRooms } from '../capacity';
+import { ExtensionQuote, HOURS_PER_DAY, PricingError } from '../pricing/pricing';
+import { PricingService } from '../pricing/pricing.service';
 import {
   AdminCancelBookingDto,
   ExtendBookingDto,
@@ -26,6 +44,8 @@ import {
 import { AdminBookingFilters, AdminBookingRow, AdminBookingsRepository } from './admin-bookings.repository';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
 const REFUNDABLE_STATUSES: BookingStatus[] = [
   BookingStatus.confirmed,
   BookingStatus.checked_in,
@@ -40,7 +60,7 @@ export interface AdminBookingListItem {
   city: string | null;
   roomTypeId: string;
   ownerId: string;
-  guestId: string;
+  guestId: string | null;
   guestPhone: string | null;
   bookingType: BookingType;
   checkInAt: Date;
@@ -75,6 +95,15 @@ export interface AdminBookingKpis {
   noShowRate: number;
 }
 
+export interface AdminExtensionQuote extends ExtensionQuote {
+  bookingId: string;
+  currentCheckOutAt: string;
+  newCheckOutAt: string;
+  available: boolean;
+  /** What the desk has to collect if the admin applies it (amount + GST). */
+  amountDuePaise: number;
+}
+
 export interface TimelineEntry {
   at: Date;
   label: string;
@@ -84,7 +113,7 @@ export interface TimelineEntry {
 export interface AdminBookingDetail {
   booking: Booking;
   property: { id: string; name: string; city: string; area: string | null };
-  guest: { id: string; phone: string; email: string };
+  guest: { id: string | null; phone: string; email: string };
   timeline: TimelineEntry[];
   adminActions: BookingAdminAction[];
 }
@@ -124,6 +153,9 @@ export class AdminBookingsService {
     private readonly bookingsRepo: BookingsRepository,
     private readonly repo: AdminBookingsRepository,
     private readonly events: TypedEventEmitter,
+    private readonly pricing: PricingService,
+    private readonly prisma: PrismaService,
+    private readonly ledger: LedgerService,
   ) {}
 
   /** GET /admin/bookings (M5 spec §3.1). */
@@ -175,7 +207,8 @@ export class AdminBookingsService {
 
     const [property, guest, adminActions] = await Promise.all([
       this.repo.findPropertyArea(booking.propertyId),
-      this.repo.findGuestContact(booking.guestId),
+      // Walk-in guests have no account: fall back to the contact on the booking.
+      booking.guestId ? this.repo.findGuestContact(booking.guestId) : Promise.resolve(null),
       this.repo.findAdminActions(id),
     ]);
 
@@ -184,7 +217,7 @@ export class AdminBookingsService {
       property: property ?? { id: booking.propertyId, name: '', city: '', area: null },
       guest: guest
         ? { id: booking.guestId, phone: guest.phone, email: guest.email }
-        : { id: booking.guestId, phone: '', email: '' },
+        : { id: booking.guestId, phone: booking.guestPhone ?? '', email: booking.guestEmail ?? '' },
       timeline: this.buildTimeline(booking, adminActions),
       adminActions,
     };
@@ -196,14 +229,19 @@ export class AdminBookingsService {
     const now = new Date();
     const reason = dto.reasonText ?? dto.reasonCategory;
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [BookingStatus.confirmed], {
-      status: BookingStatus.voided,
-      voidedAt: now,
-      voidedBy: adminId,
-      voidReason: reason,
-      paymentStatus: PaymentStatus.refunded,
-      refundAmountPaise: booking.totalAmountPaise,
-    });
+    const updated = await this.bookingsRepo.updateIfStatus(
+      id,
+      [BookingStatus.confirmed],
+      {
+        status: BookingStatus.voided,
+        voidedAt: now,
+        voidedBy: adminId,
+        voidReason: reason,
+        paymentStatus: PaymentStatus.refunded,
+        refundAmountPaise: booking.totalAmountPaise,
+      },
+      (tx) => postOnlineRefund(this.ledger, tx, booking, booking.totalAmountPaise, now),
+    );
     if (!updated) {
       throw new ConflictException(
         'This booking was just checked in by the guest. You can no longer void it.',
@@ -229,6 +267,7 @@ export class AdminBookingsService {
       reason,
       refundAmountPaise: updated.totalAmountPaise,
     });
+    this.emitRefunded(updated, updated.totalAmountPaise, reason);
 
     return updated;
   }
@@ -240,13 +279,18 @@ export class AdminBookingsService {
     const now = new Date();
     const reason = dto.reasonText ?? dto.reasonCategory;
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [BookingStatus.confirmed], {
-      status: BookingStatus.cancelled,
-      cancelledAt: now,
-      cancelledBy: `admin:${adminId}`,
-      cancelReason: reason,
-      refundAmountPaise,
-    });
+    const updated = await this.bookingsRepo.updateIfStatus(
+      id,
+      [BookingStatus.confirmed],
+      {
+        status: BookingStatus.cancelled,
+        cancelledAt: now,
+        cancelledBy: `admin:${adminId}`,
+        cancelReason: reason,
+        refundAmountPaise,
+      },
+      (tx) => postOnlineRefund(this.ledger, tx, booking, refundAmountPaise, now),
+    );
     if (!updated) {
       throw new ConflictException('This booking can no longer be cancelled.');
     }
@@ -269,8 +313,26 @@ export class AdminBookingsService {
       reason,
       refundAmountPaise,
     });
+    this.emitRefunded(updated, refundAmountPaise, reason);
 
     return updated;
+  }
+
+  /** Owner notification for a refund that came with a cancel/void (the guest's email covers it). */
+  private emitRefunded(b: Booking, amountPaise: number, reason: string): void {
+    if (amountPaise <= 0) return;
+    this.events.emit(DOMAIN_EVENTS.BOOKING_REFUNDED, {
+      bookingId: b.id,
+      bookingRef: b.bookingRef,
+      hotelId: b.propertyId,
+      ownerId: b.ownerId,
+      guestUserId: b.guestId,
+      amountPaise,
+      isPartial: amountPaise < b.totalAmountPaise,
+      reason,
+      refundedBy: 'Ezyhotels support',
+      notifyGuest: false,
+    });
   }
 
   /** POST /admin/bookings/:id/refund (M5 spec §3.5). */
@@ -291,10 +353,12 @@ export class AdminBookingsService {
     const newRefundAmountPaise = alreadyRefunded + dto.amountPaise;
     const isPartial = newRefundAmountPaise < booking.totalAmountPaise;
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [booking.status], {
-      refundAmountPaise: newRefundAmountPaise,
-      paymentStatus: PaymentStatus.refunded,
-    });
+    const updated = await this.bookingsRepo.updateIfStatus(
+      id,
+      [booking.status],
+      { refundAmountPaise: newRefundAmountPaise, paymentStatus: PaymentStatus.refunded },
+      (tx) => postOnlineRefund(this.ledger, tx, booking, dto.amountPaise, new Date()),
+    );
     if (!updated) {
       throw new ConflictException(
         'This booking was just updated by another request. Please refresh and try again.',
@@ -319,6 +383,7 @@ export class AdminBookingsService {
       amountPaise: dto.amountPaise,
       isPartial,
       reason: dto.reasonText ?? dto.reasonCategory,
+      refundedBy: 'Ezyhotels support',
     });
 
     return updated;
@@ -360,52 +425,112 @@ export class AdminBookingsService {
     return updated;
   }
 
-  /** POST /admin/bookings/:id/extend (M5 spec §3.5). */
-  async extend(id: string, adminId: string, dto: ExtendBookingDto): Promise<Booking> {
+  /**
+   * POST /admin/bookings/:id/extend/quote — what extending a checked-in stay
+   * by `hours` would cost (priced like every other extension: per-hour with
+   * the full-day cap at the booking's snapshot rates, against
+   * alreadyChargedBase, at the booking's GST rate) and whether a room is free.
+   */
+  async extendQuote(id: string, hours: number): Promise<AdminExtensionQuote> {
     const booking = await this.findOrThrow(id);
-    if (booking.status !== BookingStatus.checked_in) {
-      throw new ConflictException('This booking is not currently checked in.');
-    }
-
-    const newCheckOutAt = new Date(dto.newCheckOutAt);
-    if (Number.isNaN(newCheckOutAt.getTime()) || newCheckOutAt <= booking.checkOutAt) {
-      throw new BadRequestException(
-        'newCheckOutAt must be a valid timestamp after the current check-out time.',
-      );
-    }
-
-    const overlaps = await this.bookingsRepo.hasOverlap(
+    const priced = await this.priceAdminExtension(booking, hours);
+    const intervals = await blockedIntervals(
+      this.prisma,
       booking.roomTypeId,
       booking.checkOutAt,
-      newCheckOutAt,
+      priced.newBlockedUntil,
       booking.id,
     );
-    if (overlaps) {
-      throw new ConflictException('This extension is not available — the room is booked for that time.');
-    }
+    const available =
+      peakConcurrent(intervals, booking.checkOutAt, priced.newBlockedUntil) < sellableRooms(priced.roomType);
+    return {
+      ...priced.quote,
+      bookingId: booking.id,
+      currentCheckOutAt: booking.checkOutAt.toISOString(),
+      newCheckOutAt: priced.newCheckOutAt.toISOString(),
+      available,
+      amountDuePaise: priced.quote.totalPaise,
+    };
+  }
 
-    const durationHours = Math.round((newCheckOutAt.getTime() - booking.checkInAt.getTime()) / (60 * 60 * 1000));
+  /**
+   * POST /admin/bookings/:id/extend `{ hours, reasonText }` (M5 spec §3.5,
+   * M11). Priced like extendQuote, capacity re-checked for the added hours
+   * under the room-type lock, recorded as a BookingExtension (actor admin)
+   * with the mandatory reason.
+   *
+   * No money is collected here, so nothing is posted to the ledger and the
+   * booking's money columns (base / GST / fee / total — what payouts and
+   * refunds read) are left as collected. The priced amount is DUE: it shows as
+   * `amountDuePaise` on the desk booking views until the desk collects it
+   * (POST /owner/properties/:pid/bookings/:id/collect).
+   */
+  async extend(id: string, adminId: string, dto: ExtendBookingDto): Promise<Booking> {
+    const booking = await this.findOrThrow(id);
+    const hours = dto.hours;
+    const { quote, newCheckOutAt, newBlockedUntil } = await this.priceAdminExtension(booking, hours);
+    const newTotal = booking.durationHours + hours;
+    const amountDuePaise = quote.totalPaise;
+    const reasonText = dto.reasonText.trim();
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [BookingStatus.checked_in], {
-      checkOutAt: newCheckOutAt,
-      durationHours,
-      extensionAmountPaise: dto.extensionAmountPaise,
-      totalAmountPaise: booking.totalAmountPaise + dto.extensionAmountPaise,
-    });
-    if (!updated) {
-      throw new ConflictException(
-        'This booking was just updated by another request. Please refresh and try again.',
-      );
+    let updated: Booking;
+    try {
+      ({ booking: updated } = await this.bookingsRepo.extendWithCapacityCheck({
+        bookingId: booking.id,
+        roomTypeId: booking.roomTypeId,
+        expectedCheckOutAt: booking.checkOutAt,
+        fromStatuses: [BookingStatus.checked_in],
+        windowStart: booking.checkOutAt,
+        newBlockedUntil,
+        bookingUpdate: {
+          checkOutAt: newCheckOutAt,
+          blockedUntil: newBlockedUntil,
+          durationHours: newTotal,
+          fullDays: Math.floor(newTotal / HOURS_PER_DAY),
+          extraHours: newTotal % HOURS_PER_DAY,
+          bookingType: newTotal >= HOURS_PER_DAY ? BookingType.fullday : BookingType.hourly,
+          extensionAmountPaise: (booking.extensionAmountPaise ?? 0) + amountDuePaise,
+        },
+        extension: {
+          oldCheckOutAt: booking.checkOutAt,
+          newCheckOutAt,
+          hoursAdded: hours,
+          amountPaise: quote.amountPaise,
+          gstPaise: quote.gstPaise,
+          platformFeePaise: quote.commissionPaise,
+          actor: ExtensionActor.admin,
+          actorUserId: adminId,
+          paymentRef: null,
+          reason: `${reasonText} [amount due ₹${(amountDuePaise / 100).toFixed(2)}, not collected]`.slice(0, 300),
+        },
+      }));
+    } catch (err) {
+      if (err instanceof SlotUnavailableError) {
+        throw new ConflictException('This extension is not available — the room is booked for that time.');
+      }
+      if (err instanceof TransactionBusyError) throw new ConflictException(BUSY_TRY_AGAIN_MESSAGE);
+      if (err instanceof StaleBookingError || err instanceof BookingConflictError) {
+        throw new ConflictException(
+          'This booking was just updated by another request. Please refresh and try again.',
+        );
+      }
+      throw err;
     }
 
     await this.repo.createAdminAction({
       bookingId: id,
       adminId,
       action: BookingAdminActionType.extend,
+      reasonText,
       metadata: {
         previousCheckOutAt: booking.checkOutAt.toISOString(),
         newCheckOutAt: newCheckOutAt.toISOString(),
-        extensionAmountPaise: dto.extensionAmountPaise,
+        hoursAdded: hours,
+        amountPaise: quote.amountPaise,
+        gstPaise: quote.gstPaise,
+        amountDuePaise,
+        collected: false,
+        capApplied: quote.capApplied,
       },
     });
 
@@ -416,10 +541,58 @@ export class AdminBookingsService {
       ownerId: updated.ownerId,
       guestUserId: updated.guestId,
       newCheckOutAt: newCheckOutAt.toISOString(),
-      extensionAmountPaise: dto.extensionAmountPaise,
+      extensionAmountPaise: amountDuePaise,
     });
 
     return updated;
+  }
+
+  /** Shared by extendQuote and extend: rules + price (no capacity check). */
+  private async priceAdminExtension(booking: Booking, hours: number) {
+    if (booking.status !== BookingStatus.checked_in) {
+      throw new ConflictException('This booking is not currently checked in.');
+    }
+    if (!Number.isInteger(hours) || hours < 1) throw new BadRequestException('Add at least 1 hour.');
+    const [property, roomType, cfg] = await Promise.all([
+      this.bookingsRepo.findProperty(booking.propertyId),
+      this.bookingsRepo.findRoomType(booking.roomTypeId),
+      this.pricing.getConfig(),
+    ]);
+    if (!property || !roomType) throw new NotFoundException('Booking not found');
+
+    const newTotal = booking.durationHours + hours;
+    const maxHours = cfg.maxStayDays * HOURS_PER_DAY;
+    if (newTotal > maxHours) {
+      throw new BadRequestException(`The longest stay is ${cfg.maxStayDays} days (${maxHours} hours).`);
+    }
+    if (property.bookingPolicy === BookingPolicy.hourly && newTotal >= HOURS_PER_DAY) {
+      throw new BadRequestException('This property only accepts stays shorter than 24 hours.');
+    }
+    if (property.bookingPolicy === BookingPolicy.fullday && newTotal % HOURS_PER_DAY !== 0) {
+      throw new BadRequestException('This property only accepts whole days (24, 48, 72… hours).');
+    }
+
+    let quote: ExtensionQuote;
+    try {
+      quote = this.pricing.extensionWith(
+        cfg,
+        extensionRates(booking, roomType),
+        booking.durationHours,
+        hours,
+        await alreadyChargedBase(this.prisma, booking),
+        Number(booking.gstRatePct),
+        // Admin extensions take no online payment: the money is collected at
+        // the desk (POST .../collect) and held by the hotel, like a desk
+        // extension, so the walk-in commission rate applies.
+        { walkIn: true },
+      );
+    } catch (err) {
+      if (err instanceof PricingError) throw new BadRequestException(err.message);
+      throw err;
+    }
+    const newCheckOutAt = new Date(booking.checkOutAt.getTime() + hours * HOUR_MS);
+    const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
+    return { quote, newCheckOutAt, newBlockedUntil, roomType };
   }
 
   /** POST /admin/bookings/:id/flag (M5 spec §3.5). */
@@ -551,7 +724,7 @@ export class AdminBookingsService {
       case BookingAdminActionType.extend: {
         const newCheckOutAt = metadata.newCheckOutAt as string | undefined;
         return newCheckOutAt
-          ? `Extended to ${new Date(newCheckOutAt).toLocaleString('en-IN')}`
+          ? `Extended to ${istDateTimeLabel(newCheckOutAt)}`
           : 'Extended';
       }
       case BookingAdminActionType.flag:

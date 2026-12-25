@@ -1,74 +1,216 @@
+import { PropertyAccessService } from '../auth/property-access.service';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Booking, BookingPolicy, BookingStatus, BookingType, GlobalRole, PropertyStatus } from '@prisma/client';
+import {
+  Booking,
+  BookingPolicy,
+  BookingStatus,
+  BookingType,
+  GlobalRole,
+  Prisma,
+  Property,
+  PropertyStatus,
+  RoomType,
+} from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
-import { PlatformConfigService } from '../platform/platform-config.service';
-import { BookingsRepository, SlotUnavailableError } from './bookings.repository';
+import { istDateString, istDayBounds, isOnHalfHour, isWithinIstWindow } from '../../common/time/ist';
+import { PrismaService } from '../database/prisma.service';
+import { LedgerService } from '../finance/ledger.service';
+import { postOnlineRefund } from '../finance/refund-legs';
+import {
+  StayLimits,
+  StayPolicy,
+  availabilitySlots,
+  slotsHorizon,
+  stayLengthProblem,
+  stayLimits,
+} from './availability-slots';
+import {
+  BUSY_TRY_AGAIN_MESSAGE,
+  BookingConflictError,
+  BookingsRepository,
+  RoomTypeNotOnSaleError,
+  SHORT_NO_SHOW_HOURS,
+  SlotUnavailableError,
+  TransactionBusyError,
+  blockedIntervals,
+} from './bookings.repository';
+import { peakConcurrent, sellableRooms } from './capacity';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInDto } from './dto/check-in.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import { ownGuestView } from './booking-views';
+import { HOURS_PER_DAY, PricingError, Quote } from './pricing/pricing';
+import { PreviewInput, PreviewResult, PublicQuote, previewPrices, publicQuote } from './pricing/pricing-preview';
+import { PricingConfig, PricingService } from './pricing/pricing.service';
 
-const GST_RATE = 0.18;
-const NO_SHOW_GRACE_MINUTES = 30;
 const CHECK_IN_EARLY_WINDOW_MINUTES = 15;
-const PAYMENT_TIMEOUT_MINUTES = 30;
-const DEFAULT_MIN_BOOKING_HOURS = 3;
-const FULLDAY_DURATION_HOURS = 24;
+const NO_SHOW_GRACE_SHORT_MINUTES = 15; // stays under 3 h (plan §1 default)
+const NO_SHOW_GRACE_MINUTES = 30;
+const PAYMENT_TIMEOUT_MINUTES = 30; // stays of 24 h or more; shorter use shortStayHoldMinutes
+export const DEFAULT_MIN_BOOKING_HOURS = 3;
+/** The desk handles overdue guests; the job only closes stays forgotten this long. */
+const AUTO_CHECKOUT_AFTER_HOURS = 12;
 // A booking's check-in must be roughly "now or later" (a small grace absorbs
 // client/server clock skew and in-flight requests) and no further out than a
 // sane horizon — reject stale dates (yesterday) and absurd ones (year 2100).
 const BOOKING_PAST_GRACE_MINUTES = 10;
 const BOOKING_HORIZON_DAYS = 90;
+const MINUTE_MS = 60 * 1000;
+const HOUR_MS = 60 * MINUTE_MS;
+
+export const DESK_CHECK_IN_MESSAGE = 'Check-in happens at the hotel desk. Show your booking QR code at the front desk.';
+export const DESK_CHECK_OUT_MESSAGE = 'Check-out happens at the hotel desk.';
+
+/** Caller of a desk action on the legacy guest routes. */
+export type DeskUser = { id: string; globalRole: GlobalRole };
+
+/** 409 when a room type is full for the asked window (also when two guests race for the last room). */
+export const ROOM_TYPE_FULL_MESSAGE = 'No rooms of this type are free at that time. Please pick another time.';
+/** @deprecated Same text as ROOM_TYPE_FULL_MESSAGE (kept for old imports). */
+export const JUST_BOOKED_MESSAGE = ROOM_TYPE_FULL_MESSAGE;
+const NOT_ON_SALE_MESSAGE = 'No rooms of this type can be booked right now. Please choose another room.';
+
+/** Minutes after check-in before a confirmed booking becomes a no-show. */
+export function noShowGraceMinutes(durationHours: number): number {
+  return durationHours < SHORT_NO_SHOW_HOURS ? NO_SHOW_GRACE_SHORT_MINUTES : NO_SHOW_GRACE_MINUTES;
+}
+
+/** Hotel minimum stay: the property's choice (1, 2 or 3; empty = 3), never below the platform floor. */
+export function hotelMinHours(property: Pick<Property, 'minBookingHours'>, platformFloor: number): number {
+  return Math.max(property.minBookingHours ?? DEFAULT_MIN_BOOKING_HOURS, platformFloor, 1);
+}
 
 // Shared with AdminBookingsService (admin-initiated cancellation, M5 spec §3.5).
+// Under 24 h: full refund ≥ 2 h before check-in, else none. 24 h or more:
+// full ≥ 24 h before, else 50 %. Based on the stay length, not the label.
 export function calculateBookingRefund(booking: Booking): number {
-  const hoursUntilCheckIn = (booking.checkInAt.getTime() - Date.now()) / (60 * 60 * 1000);
+  const hoursUntilCheckIn = (booking.checkInAt.getTime() - Date.now()) / HOUR_MS;
 
-  if (booking.bookingType === BookingType.hourly) {
+  if (booking.durationHours < HOURS_PER_DAY) {
     return hoursUntilCheckIn >= 2 ? booking.totalAmountPaise : 0;
   }
 
   return hoursUntilCheckIn >= 24 ? booking.totalAmountPaise : Math.floor(booking.totalAmountPaise / 2);
 }
 
+export type LengthBucket = '<3h' | '3–6h' | '6–12h' | '12–24h' | 'multi-day';
+
+/** Length-mix buckets in display order. */
+export const LENGTH_BUCKETS: LengthBucket[] = ['<3h', '3–6h', '6–12h', '12–24h', 'multi-day'];
+
+/** Length-mix bucket for analytics (24 h exactly counts as 12–24h). */
+export function lengthBucket(hours: number): LengthBucket {
+  if (hours < 3) return '<3h';
+  if (hours < 6) return '3–6h';
+  if (hours < 12) return '6–12h';
+  if (hours <= 24) return '12–24h';
+  return 'multi-day';
+}
+
+export type PublicQuoteView = PublicQuote & { minHours: number; maxHours: number };
+
 @Injectable()
 export class BookingsService {
   constructor(
+    private readonly access: PropertyAccessService,
     private readonly repo: BookingsRepository,
     private readonly events: TypedEventEmitter,
-    private readonly platformConfig: PlatformConfigService,
+    private readonly pricing: PricingService,
+    private readonly prisma: PrismaService,
+    private readonly ledger: LedgerService,
   ) {}
 
+  /**
+   * Legacy availability (GET /properties/:id/availability), public. Only for
+   * approved, active properties, and only counts (security review L9): rooms
+   * free in each IST hour of the day — never the booked intervals, which
+   * revealed when other guests arrive and leave.
+   */
   async getAvailability(propertyId: string, roomTypeId: string, date: string) {
+    const property = await this.repo.findProperty(propertyId);
+    if (!property || property.status !== PropertyStatus.approved || !property.isActive) {
+      throw new NotFoundException('Property not found');
+    }
     const roomType = await this.repo.findRoomType(roomTypeId);
     if (!roomType || roomType.propertyId !== propertyId) {
       throw new NotFoundException('Room type not found for this property');
     }
 
-    const dayStart = new Date(`${date}T00:00:00.000Z`);
-    const dayEnd = new Date(`${date}T23:59:59.999Z`);
-    if (Number.isNaN(dayStart.getTime())) {
-      throw new BadRequestException('Invalid date');
+    const { start, end } = this.istBoundsOrThrow(date);
+    const intervals = await blockedIntervals(this.prisma, roomTypeId, start, end);
+    const sellable = sellableRooms(roomType);
+    const hours: Array<{ at: string; free: number }> = [];
+    for (let t = start.getTime(); t < end.getTime(); t += HOUR_MS) {
+      const s = new Date(t);
+      const e = new Date(t + HOUR_MS);
+      hours.push({ at: s.toISOString(), free: Math.max(0, sellable - peakConcurrent(intervals, s, e)) });
     }
-
-    const bookings = await this.repo.findOverlappingForAvailability(roomTypeId, dayStart, dayEnd);
 
     return {
       roomTypeId,
       date,
       totalRooms: roomType.count,
-      bookedIntervals: bookings.map((b) => ({ checkInAt: b.checkInAt, checkOutAt: b.checkOutAt })),
+      sellableRooms: sellable,
+      /** Rooms free in each IST hour [at, at + 1 h) — the lowest count during that hour. */
+      hours,
     };
   }
 
+  // ─── Pricing preview / public quote / public availability (M11) ──────────
+
+  /** POST /pricing/preview — owner price editor, before saving. */
+  async previewPricing(input: PreviewInput): Promise<PreviewResult> {
+    const cfg = await this.pricing.getConfig();
+    return previewPrices(input, cfg, cfg.commissionPct);
+  }
+
+  /** POST /public/properties/:propertyId/quote */
+  async getPublicQuote(propertyId: string, roomTypeId: string, hours: number): Promise<PublicQuoteView> {
+    const { property, roomType } = await this.findBookable(propertyId, roomTypeId);
+    const cfg = await this.pricing.getConfig();
+    const limits = this.limitsFor(property, roomType, cfg);
+    const problem = stayLengthProblem(hours, limits);
+    if (problem) throw new BadRequestException(problem);
+    const q = this.quoteOrThrow(cfg, roomType, hours);
+    return { ...publicQuote(q), minHours: limits.minHours, maxHours: limits.maxHours };
+  }
+
+  /** GET /public/properties/:propertyId/availability — longest stay per 30-min start time. */
+  async getPublicAvailability(propertyId: string, roomTypeId: string, date: string) {
+    const { property, roomType } = await this.findBookable(propertyId, roomTypeId);
+    this.istBoundsOrThrow(date);
+    const cfg = await this.pricing.getConfig();
+    const limits = this.limitsFor(property, roomType, cfg);
+    const buffer = property.cleaningBufferMinutes;
+    const horizon = slotsHorizon(date, limits.maxHours, buffer);
+    const intervals = await blockedIntervals(this.prisma, roomType.id, horizon.from, horizon.to);
+    const slots = availabilitySlots({
+      date,
+      now: new Date(),
+      room: roomType,
+      sellable: sellableRooms(roomType),
+      intervals,
+      bufferMinutes: buffer,
+      limits,
+      checkinFrom: property.checkinFrom,
+      checkinTo: property.checkinTo,
+      nightDesk: property.nightDesk,
+    });
+    return { date, roomTypeId, minHours: limits.minHours, maxHours: limits.maxHours, slots };
+  }
+
+  // ─── App booking ──────────────────────────────────────────────────────────
+
   async createBooking(guestId: string, dto: CreateBookingDto): Promise<Booking> {
     const property = await this.repo.findProperty(dto.propertyId);
-    if (!property || property.status !== PropertyStatus.approved) {
+    if (!property || property.status !== PropertyStatus.approved || !property.isActive) {
       throw new NotFoundException('Property not found');
     }
 
@@ -77,7 +219,14 @@ export class BookingsService {
       throw new NotFoundException('Room type not found for this property');
     }
 
-    this.assertBookingTypeAllowed(dto.bookingType, property.bookingPolicy);
+    if (!property.bookingPolicy) {
+      throw new BadRequestException('This property has not configured a booking policy.');
+    }
+
+    const cfg = await this.pricing.getConfig();
+    const minHours = hotelMinHours(property, cfg.minBookingHours);
+    const durationHours = this.resolveDurationHours(dto, minHours);
+    this.assertBookingTypeAllowed(durationHours, property.bookingPolicy);
 
     const checkInAt = new Date(dto.checkInAt);
     if (Number.isNaN(checkInAt.getTime())) {
@@ -85,47 +234,42 @@ export class BookingsService {
     }
 
     const nowMs = Date.now();
-    if (checkInAt.getTime() < nowMs - BOOKING_PAST_GRACE_MINUTES * 60 * 1000) {
+    if (checkInAt.getTime() < nowMs - BOOKING_PAST_GRACE_MINUTES * MINUTE_MS) {
       throw new BadRequestException('checkInAt cannot be in the past.');
     }
-    if (checkInAt.getTime() > nowMs + BOOKING_HORIZON_DAYS * 24 * 60 * 60 * 1000) {
+    if (checkInAt.getTime() > nowMs + BOOKING_HORIZON_DAYS * 24 * HOUR_MS) {
       throw new BadRequestException(`checkInAt cannot be more than ${BOOKING_HORIZON_DAYS} days in the future.`);
     }
+    if (!isOnHalfHour(checkInAt)) {
+      throw new BadRequestException('Check-in must start on the hour or half hour.');
+    }
+    if (!property.nightDesk && !isWithinIstWindow(checkInAt, property.checkinFrom, property.checkinTo)) {
+      throw new BadRequestException(
+        `This property accepts check-in between ${property.checkinFrom} and ${property.checkinTo} (IST).`,
+      );
+    }
 
-    let durationHours: number;
-    let checkOutAt: Date;
-    if (dto.bookingType === BookingType.hourly) {
-      const minHours = property.minBookingHours ?? DEFAULT_MIN_BOOKING_HOURS;
-      durationHours = dto.durationHours ?? minHours;
-      if (durationHours < minHours) {
-        throw new BadRequestException(`Minimum booking duration is ${minHours} hours.`);
-      }
-      checkOutAt = new Date(checkInAt.getTime() + durationHours * 60 * 60 * 1000);
-    } else {
-      durationHours = FULLDAY_DURATION_HOURS;
-      checkOutAt = new Date(checkInAt.getTime() + FULLDAY_DURATION_HOURS * 60 * 60 * 1000);
+    if (durationHours < minHours) {
+      throw new BadRequestException(`Minimum booking duration is ${minHours} hours.`);
+    }
+    const maxHours = cfg.maxStayDays * HOURS_PER_DAY;
+    if (durationHours > maxHours) {
+      throw new BadRequestException(`The longest stay is ${cfg.maxStayDays} days (${maxHours} hours).`);
     }
 
     if (roomType.maxOccupancy != null && dto.guestCount > roomType.maxOccupancy) {
       throw new BadRequestException(`Maximum occupancy for this room is ${roomType.maxOccupancy} guests.`);
     }
 
-    const ratePaise = dto.bookingType === BookingType.hourly ? roomType.hourlyRatePaise : roomType.fulldayRatePaise;
-    if (ratePaise == null) {
-      throw new BadRequestException(
-        'This room type does not have pricing configured for the requested booking type.',
-      );
-    }
+    // Per-hour price with the full-day cap; GST by slab; commission from
+    // settings. Commission is the platform's cut, DEDUCTED from the owner's
+    // payout downstream — the guest is charged base + GST only.
+    const q = this.quoteOrThrow(cfg, roomType, durationHours);
 
-    const baseAmountPaise = dto.bookingType === BookingType.hourly ? ratePaise * durationHours : ratePaise;
-    const gstAmountPaise = Math.round(baseAmountPaise * GST_RATE);
-    // Platform commission = commissionPct of the base tariff (from PlatformSettings).
-    // It is the platform's cut, DEDUCTED from the owner's payout downstream
-    // (payouts: ownerGross = base − platformFee − refund) — NOT added on top of
-    // what the guest pays. The guest is charged base + GST only.
-    const { commissionPct } = await this.platformConfig.getMoneyConfig();
-    const platformFeePaise = this.platformConfig.commissionPaise(baseAmountPaise, commissionPct);
-    const totalAmountPaise = baseAmountPaise + gstAmountPaise;
+    const checkOutAt = new Date(checkInAt.getTime() + durationHours * HOUR_MS);
+    const blockedUntil = new Date(checkOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
+    // Fast path only: the room type is re-read inside the room-type lock.
+    if (sellableRooms(roomType) <= 0) throw new ConflictException(NOT_ON_SALE_MESSAGE);
 
     const bookingRef = await this.repo.generateBookingRef();
 
@@ -138,29 +282,36 @@ export class BookingsService {
           roomTypeId: roomType.id,
           ownerId: property.ownerId,
           guestId,
-          bookingType: dto.bookingType,
+          bookingType: q.label === 'fullday' ? BookingType.fullday : BookingType.hourly,
           checkInAt,
           checkOutAt,
+          blockedUntil,
           durationHours,
+          fullDays: q.fullDays,
+          extraHours: q.extraHours,
+          gstRatePct: q.gstRatePct,
+          pricingSnapshot: q.snapshot as unknown as Prisma.InputJsonValue,
           guestCount: dto.guestCount,
           guestName: dto.guestName ?? null,
           guestPhone: dto.guestPhone ?? null,
           guestEmail: dto.guestEmail ?? null,
           specialRequests: dto.specialRequests ?? null,
-          baseAmountPaise,
-          gstAmountPaise,
-          platformFeePaise,
-          totalAmountPaise,
+          baseAmountPaise: q.basePaise,
+          gstAmountPaise: q.gstPaise,
+          platformFeePaise: q.commissionPaise,
+          totalAmountPaise: q.totalPaise,
         },
         roomType.id,
-        roomType.count,
         checkInAt,
-        checkOutAt,
+        blockedUntil,
       );
     } catch (err) {
-      if (err instanceof SlotUnavailableError) {
-        throw new ConflictException('This slot was just booked. Please choose another time.');
+      // Full and lost-the-race read the same to the guest.
+      if (err instanceof SlotUnavailableError || err instanceof BookingConflictError) {
+        throw new ConflictException(ROOM_TYPE_FULL_MESSAGE);
       }
+      if (err instanceof RoomTypeNotOnSaleError) throw new ConflictException(NOT_ON_SALE_MESSAGE);
+      if (err instanceof TransactionBusyError) throw new ConflictException(BUSY_TRY_AGAIN_MESSAGE);
       throw err;
     }
 
@@ -185,39 +336,35 @@ export class BookingsService {
     if (!booking) throw new NotFoundException('Booking not found');
 
     const isAdmin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
-    if (!isAdmin && booking.guestId !== user.id && booking.ownerId !== user.id) {
-      throw new NotFoundException('Booking not found');
+    const isGuest = booking.guestId != null && booking.guestId === user.id;
+    if (!isAdmin && !isGuest) {
+      // 404, not 403, so a booking id reveals nothing to outsiders.
+      await this.access.authorize(user, booking.propertyId, 'view_bookings').catch(() => {
+        throw new NotFoundException('Booking not found');
+      });
     }
     return booking;
   }
 
   async listMyBookings(guestId: string, status: BookingStatus | undefined, page: number, limit: number) {
     const [items, total] = await this.repo.findManyByGuest(guestId, status, (page - 1) * limit, limit);
-    return { items, total, page, limit };
+    // Explicit field list (never ID ciphertext, flags, staff ids or ownerId).
+    return { items: items.map(ownGuestView), total, page, limit };
   }
 
-  async listPropertyBookings(propertyId: string, page: number, limit: number) {
-    const [items, total] = await this.repo.findManyByProperty(propertyId, (page - 1) * limit, limit);
-    return { items, total, page, limit };
-  }
-
-  // Owner dashboard: headline counts + this-week revenue + 5 most-recent bookings.
-  async getOwnerDashboard(propertyId: string) {
-    const now = new Date();
-    const todayStart = new Date(now); todayStart.setHours(0, 0, 0, 0);
-    const todayEnd = new Date(now); todayEnd.setHours(23, 59, 59, 999);
-    const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-
-    const stats = await this.repo.dashboardStats(propertyId, todayStart, todayEnd, weekAgo, now);
-    const [recent] = await this.repo.findManyByProperty(propertyId, 0, 5);
-    return { ...stats, recent };
-  }
-
-  // Owner analytics over a look-back window: daily revenue, mix by type/status,
-  // and headline totals. Aggregated in-memory (demo/pilot scale).
+  // Owner analytics over a look-back window: daily revenue (IST days), mix by
+  // type/status/source/length, hours sold vs sellable. Aggregated in-memory
+  // (pilot scale). "Earning" = confirmed, checked in or completed, by the
+  // booking's creation time in the window.
   async getOwnerAnalytics(propertyId: string, days: number) {
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-    const rows = await this.repo.findForAnalytics(propertyId, since);
+    const since = new Date(Date.now() - days * 24 * HOUR_MS);
+    const [rows, roomTypes] = await Promise.all([
+      this.repo.findForAnalytics(propertyId, since),
+      this.prisma.roomType.findMany({
+        where: { propertyId },
+        select: { count: true, outOfOrderCount: true, isPaused: true },
+      }),
+    ]);
 
     const earning = new Set<BookingStatus>([
       BookingStatus.confirmed,
@@ -227,19 +374,36 @@ export class BookingsService {
     const revenueByDayMap = new Map<string, number>();
     const byType: Record<string, number> = { hourly: 0, fullday: 0 };
     const byStatus: Record<string, number> = {};
+    const bySource: Record<string, number> = { app: 0, walk_in: 0 };
+    const lengthCounts: Record<LengthBucket, number> = {
+      '<3h': 0,
+      '3–6h': 0,
+      '6–12h': 0,
+      '12–24h': 0,
+      'multi-day': 0,
+    };
     let revenuePaise = 0;
     let earningCount = 0;
+    let earningHours = 0;
 
     for (const r of rows) {
       byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
       byType[r.bookingType] = (byType[r.bookingType] ?? 0) + 1;
+      bySource[r.source] = (bySource[r.source] ?? 0) + 1;
       if (earning.has(r.status)) {
         revenuePaise += r.totalAmountPaise;
         earningCount += 1;
-        const day = r.createdAt.toISOString().slice(0, 10);
+        earningHours += r.durationHours;
+        lengthCounts[lengthBucket(r.durationHours)] += 1;
+        const day = istDateString(r.createdAt);
         revenueByDayMap.set(day, (revenueByDayMap.get(day) ?? 0) + r.totalAmountPaise);
       }
     }
+
+    const avgHoursPerStay = earningCount > 0 ? Math.round((earningHours / earningCount) * 10) / 10 : 0;
+    // Sellable room-hours in the window: rooms on sale now × hours in the window.
+    const sellableRoomsNow = roomTypes.reduce((n, rt) => n + sellableRooms(rt), 0);
+    const roomHoursSellable = sellableRoomsNow * days * 24;
 
     return {
       days,
@@ -247,22 +411,29 @@ export class BookingsService {
         bookings: rows.length,
         revenuePaise,
         avgBookingValuePaise: earningCount > 0 ? Math.round(revenuePaise / earningCount) : 0,
+        avgHoursPerStay,
+        /** @deprecated same as avgHoursPerStay (kept for older portal builds). */
+        avgHours: avgHoursPerStay,
+        roomHoursSold: earningHours,
+        roomHoursSellable,
       },
       byType,
       byStatus,
+      bySource,
+      lengthMix: LENGTH_BUCKETS.map((bucket) => ({ bucket, count: lengthCounts[bucket] })),
       revenueByDay: [...revenueByDayMap.entries()].map(([date, paise]) => ({ date, revenuePaise: paise })),
     };
   }
 
-  async checkIn(bookingId: string, dto: CheckInDto, userId: string): Promise<Booking> {
-    // FLAG (Layer-C follow-up, not fixed here): check-in is gated on
-    // booking.guestId === userId, so the guest scans/enters the QR that was
-    // returned to them and self-marks the booking checked_in. Physical
-    // check-in should instead be owner/staff-scoped (the property verifies the
-    // guest's QR), i.e. authorize userId against the property's owner/staff
-    // roles rather than the guest. Same concern in checkOut() below.
-    const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId !== userId) throw new NotFoundException('Booking not found');
+  /**
+   * Legacy check-in by QR (POST /bookings/:id/check-in). M11: check-in happens
+   * at the hotel desk, so only the property's OWNER/MANAGER/STAFF or an admin
+   * may use it; the guest who holds the QR gets 403 (they show it at the desk).
+   * The portal uses POST /owner/properties/:pid/bookings/:id/check-in, which
+   * also records the room number and guest ID.
+   */
+  async checkIn(bookingId: string, dto: CheckInDto, user: DeskUser): Promise<Booking> {
+    const booking = await this.bookingForDeskAction(bookingId, user, DESK_CHECK_IN_MESSAGE);
     if (booking.status !== BookingStatus.confirmed) {
       throw new ConflictException('This booking cannot be checked in.');
     }
@@ -274,8 +445,8 @@ export class BookingsService {
     }
 
     const now = new Date();
-    const earliest = new Date(booking.checkInAt.getTime() - CHECK_IN_EARLY_WINDOW_MINUTES * 60 * 1000);
-    const latest = new Date(booking.checkInAt.getTime() + NO_SHOW_GRACE_MINUTES * 60 * 1000);
+    const earliest = new Date(booking.checkInAt.getTime() - CHECK_IN_EARLY_WINDOW_MINUTES * MINUTE_MS);
+    const latest = new Date(booking.checkInAt.getTime() + noShowGraceMinutes(booking.durationHours) * MINUTE_MS);
     if (now < earliest || now > latest) {
       throw new ConflictException('Check-in window has closed for this booking.');
     }
@@ -283,6 +454,7 @@ export class BookingsService {
     const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.confirmed], {
       status: BookingStatus.checked_in,
       checkedInAt: now,
+      checkedInByUserId: user.id,
       qrCode: null,
     });
     if (!updated) {
@@ -302,9 +474,9 @@ export class BookingsService {
     return updated;
   }
 
-  async checkOut(bookingId: string, userId: string): Promise<Booking> {
-    const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId !== userId) throw new NotFoundException('Booking not found');
+  /** Legacy check-out (POST /bookings/:id/check-out): property staff or admin only, like checkIn. */
+  async checkOut(bookingId: string, user: DeskUser): Promise<Booking> {
+    const booking = await this.bookingForDeskAction(bookingId, user, DESK_CHECK_OUT_MESSAGE);
     if (booking.status !== BookingStatus.checked_in) {
       throw new ConflictException('This booking has not been checked in yet.');
     }
@@ -313,6 +485,9 @@ export class BookingsService {
     const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.checked_in], {
       status: BookingStatus.completed,
       checkedOutAt: now,
+      checkedOutByUserId: user.id,
+      // Keep the cleaning buffer from the actual check-out time (as the desk does).
+      blockedUntil: new Date(now.getTime() + Math.max(0, booking.blockedUntil.getTime() - booking.checkOutAt.getTime())),
     });
     if (!updated) {
       throw new ConflictException('This booking was just updated by another request. Please refresh and try again.');
@@ -339,13 +514,19 @@ export class BookingsService {
 
     const refundAmountPaise = calculateBookingRefund(booking);
     const now = new Date();
-    const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.confirmed], {
-      status: BookingStatus.cancelled,
-      cancelledAt: now,
-      cancelledBy: 'guest',
-      cancelReason: dto.reason ?? null,
-      refundAmountPaise,
-    });
+    const updated = await this.repo.updateIfStatus(
+      booking.id,
+      [BookingStatus.confirmed],
+      {
+        status: BookingStatus.cancelled,
+        cancelledAt: now,
+        cancelledBy: 'guest',
+        cancelReason: dto.reason ?? null,
+        refundAmountPaise,
+      },
+      // Refund legs (memo refund_due) in the same transaction as the cancel.
+      async (tx) => this.postRefund(tx, booking, refundAmountPaise, now),
+    );
     if (!updated) {
       throw new ConflictException('This booking can no longer be cancelled.');
     }
@@ -359,17 +540,42 @@ export class BookingsService {
       reason: dto.reason ?? 'guest_cancelled',
       refundAmountPaise,
     });
+    if (refundAmountPaise > 0) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_REFUNDED, {
+        bookingId: updated.id,
+        bookingRef: updated.bookingRef,
+        hotelId: updated.propertyId,
+        ownerId: updated.ownerId,
+        guestUserId: updated.guestId,
+        amountPaise: refundAmountPaise,
+        isPartial: refundAmountPaise < updated.totalAmountPaise,
+        reason: dto.reason ?? 'Cancelled by the guest',
+        refundedBy: 'the guest (cancellation policy)',
+        notifyGuest: false,
+      });
+    }
 
     return updated;
   }
 
-  // --- Scheduled lifecycle jobs (M3 spec §5) ---
+  /** Refund legs for an online payment (no-op for 0, unpaid or walk-in bookings). */
+  private postRefund(tx: Prisma.TransactionClient, booking: Booking, refundPaise: number, at: Date): Promise<void> {
+    return postOnlineRefund(this.ledger, tx, booking, refundPaise, at);
+  }
 
+  // --- Scheduled lifecycle jobs (M3 spec §5, M11 timings) ---
+
+  /**
+   * Safety net only: the desk checks guests out and handles overdue stays
+   * (15-min grace, then the desk offers extra hours; never auto-charged). A
+   * checked_in stay is closed here only once it is 12 hours past check-out.
+   */
   async runAutoCheckout(now: Date = new Date()): Promise<number> {
-    const due = await this.repo.findCheckedInPastCheckout(now);
+    const cutoff = new Date(now.getTime() - AUTO_CHECKOUT_AFTER_HOURS * HOUR_MS);
+    const due = await this.repo.findCheckedInPastCheckout(cutoff);
     let processed = 0;
     for (const booking of due) {
-      // updateIfStatus guards against a concurrent guest check-out/cancel
+      // updateIfStatus guards against a concurrent desk check-out/cancel
       // racing this job (M3 spec §8: whichever commits first wins).
       const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.checked_in], {
         status: BookingStatus.completed,
@@ -390,9 +596,11 @@ export class BookingsService {
     return processed;
   }
 
+  /** No-show after 15 min for stays under 3 h, 30 min otherwise. */
   async runNoShowDetection(now: Date = new Date()): Promise<number> {
-    const graceDeadline = new Date(now.getTime() - NO_SHOW_GRACE_MINUTES * 60 * 1000);
-    const due = await this.repo.findConfirmedPastNoShowGrace(graceDeadline);
+    const shortDeadline = new Date(now.getTime() - NO_SHOW_GRACE_SHORT_MINUTES * MINUTE_MS);
+    const longDeadline = new Date(now.getTime() - NO_SHOW_GRACE_MINUTES * MINUTE_MS);
+    const due = await this.repo.findConfirmedPastNoShowGrace(shortDeadline, longDeadline);
     let processed = 0;
     for (const booking of due) {
       const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.confirmed], {
@@ -407,15 +615,18 @@ export class BookingsService {
         hotelId: updated.propertyId,
         ownerId: updated.ownerId,
         guestUserId: updated.guestId,
-        reason: 'Guest did not check in within the 30-minute grace period.',
+        reason: `Guest did not check in within the ${noShowGraceMinutes(updated.durationHours)}-minute grace period.`,
       });
     }
     return processed;
   }
 
+  /** Unpaid app bookings hold the room 10 min (shortStayHoldMinutes) under 24 h, 30 min otherwise. */
   async runPaymentTimeouts(now: Date = new Date()): Promise<number> {
-    const cutoff = new Date(now.getTime() - PAYMENT_TIMEOUT_MINUTES * 60 * 1000);
-    const due = await this.repo.findPendingPaymentTimedOut(cutoff);
+    const cfg = await this.pricing.getConfig();
+    const shortCutoff = new Date(now.getTime() - cfg.shortStayHoldMinutes * MINUTE_MS);
+    const longCutoff = new Date(now.getTime() - PAYMENT_TIMEOUT_MINUTES * MINUTE_MS);
+    const due = await this.repo.findPendingPaymentTimedOut(shortCutoff, longCutoff);
     let processed = 0;
     for (const booking of due) {
       const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.pending_payment], {
@@ -440,19 +651,95 @@ export class BookingsService {
     return processed;
   }
 
-  private assertBookingTypeAllowed(requested: BookingType, policy: BookingPolicy | null): void {
-    if (!policy) {
-      throw new BadRequestException('This property has not configured a booking policy.');
+  // ─── helpers ──────────────────────────────────────────────────────────────
+
+  /**
+   * Stay length in whole hours. `bookingType` is only a label now: a legacy
+   * `fullday` request without hours (or with fewer than 24, which old clients
+   * sent and the server ignored) books 24 h; no hours otherwise means the
+   * hotel minimum.
+   */
+  private resolveDurationHours(dto: CreateBookingDto, minHours: number): number {
+    if (dto.bookingType === BookingType.fullday && (dto.durationHours == null || dto.durationHours < HOURS_PER_DAY)) {
+      return HOURS_PER_DAY;
     }
+    return dto.durationHours ?? minHours;
+  }
+
+  /**
+   * Booking policy by stay length: `hourly` → stays under 24 h only;
+   * `fullday` → whole days (24, 48, …) only; `both` → any length.
+   */
+  private assertBookingTypeAllowed(durationHours: number, policy: BookingPolicy): void {
     if (policy === BookingPolicy.both) return;
-    if ((policy as string) !== (requested as string)) {
-      throw new BadRequestException(`This property only accepts ${policy} bookings.`);
+    if (policy === BookingPolicy.hourly && durationHours >= HOURS_PER_DAY) {
+      throw new BadRequestException('This property only accepts hourly bookings (stays shorter than 24 hours).');
     }
+    if (policy === BookingPolicy.fullday && durationHours % HOURS_PER_DAY !== 0) {
+      throw new BadRequestException('This property only accepts fullday bookings (24, 48, 72… hours).');
+    }
+  }
+
+  private limitsFor(property: Property, roomType: RoomType, cfg: PricingConfig): StayLimits {
+    const policy = (property.bookingPolicy ?? BookingPolicy.both) as StayPolicy;
+    return stayLimits(roomType, policy, hotelMinHours(property, cfg.minBookingHours), cfg.maxStayDays);
+  }
+
+  private quoteOrThrow(cfg: PricingConfig, roomType: RoomType, hours: number): Quote {
+    try {
+      return this.pricing.quoteWith(cfg, roomType, hours);
+    } catch (err) {
+      if (err instanceof PricingError) throw new BadRequestException(err.message);
+      throw err;
+    }
+  }
+
+  private async findBookable(
+    propertyId: string,
+    roomTypeId: string,
+  ): Promise<{ property: Property; roomType: RoomType }> {
+    const property = await this.repo.findProperty(propertyId);
+    if (!property || property.status !== PropertyStatus.approved || !property.isActive) {
+      throw new NotFoundException('Property not found');
+    }
+    const roomType = await this.repo.findRoomType(roomTypeId);
+    if (!roomType || roomType.propertyId !== propertyId) {
+      throw new NotFoundException('Room type not found for this property');
+    }
+    return { property, roomType };
+  }
+
+  private istBoundsOrThrow(date: string): { start: Date; end: Date } {
+    try {
+      return istDayBounds(date);
+    } catch {
+      throw new BadRequestException('Invalid date (use YYYY-MM-DD).');
+    }
+  }
+
+  /**
+   * Load a booking for a desk action on the legacy guest routes. Admins and the
+   * property's OWNER/MANAGER/STAFF pass; the booking's own guest gets 403 with
+   * a plain message; anyone else gets 404 (never reveal other bookings).
+   */
+  private async bookingForDeskAction(bookingId: string, user: DeskUser, guestMessage: string): Promise<Booking> {
+    const booking = await this.repo.findById(bookingId);
+    if (!booking) throw new NotFoundException('Booking not found');
+    const isAdmin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
+    if (isAdmin) return booking;
+    if (booking.guestId != null && booking.guestId === user.id) throw new ForbiddenException(guestMessage);
+    // Hotel permission model (develop): any role with check_in_out on this property.
+    try {
+      await this.access.authorize(user, booking.propertyId, 'check_in_out');
+    } catch {
+      throw new NotFoundException('Booking not found');
+    }
+    return booking;
   }
 
   private async getOwnedByGuest(bookingId: string, guestId: string): Promise<Booking> {
     const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId !== guestId) {
+    if (!booking || booking.guestId == null || booking.guestId !== guestId) {
       throw new NotFoundException('Booking not found');
     }
     return booking;

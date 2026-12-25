@@ -1,3 +1,4 @@
+import { publicUploads } from './modules/uploads/public-uploads.middleware';
 import { join } from 'path';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -51,18 +52,9 @@ async function bootstrap(): Promise<void> {
       callback(new Error(`Origin ${origin} is not allowed by CORS`), false);
     },
     credentials: true,
+    exposedHeaders: ['Retry-After', 'Retry-After-strict', 'Retry-After-upload'],
   });
-  // Serve locally-stored uploads (photos/documents) at /uploads. Marked
-  // Cross-Origin-Resource-Policy: cross-origin so the portal (3000) and
-  // storefront (3001) can load these assets across origins despite helmet's
-  // default same-site CORP. Storage lives on local disk in dev; swap the
-  // StorageService for S3 in prod (files would then be served from the bucket).
-  app.useStaticAssets(join(process.cwd(), 'uploads'), {
-    prefix: '/uploads/',
-    setHeaders: (res) => {
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    },
-  });
+  app.use('/uploads', publicUploads(join(config.get<string>('UPLOAD_STORAGE_ROOT') ?? process.cwd(), 'uploads')));
 
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new RequestLoggingInterceptor(), new CacheControlInterceptor());
@@ -77,8 +69,8 @@ async function bootstrap(): Promise<void> {
 
   if (!isProduction) {
     const swaggerConfig = new DocumentBuilder()
-      .setTitle('QuickNest API')
-      .setDescription('Backend APIs for QuickNest hotel booking platform')
+      .setTitle('EzyHotels API')
+      .setDescription('Backend APIs for EzyHotels hotel booking platform')
       .setVersion('0.1.0')
       .addBearerAuth()
       .build();

@@ -20,12 +20,16 @@ export class OtpDeliveryService {
         throw new InternalServerErrorException('SMS gateway is not configured');
       }
 
-      // No SMS gateway configured — log the full OTP so local dev and QA
-      // can complete verification without a real phone. Never reaches
-      // production because the gateway check above throws first.
-      this.logger.warn(
-        `[DEV] OTP for ${this.maskPhone(phone)}: ${otp}`,
-      );
+      // No SMS gateway configured. Automated tests (NODE_ENV=test) read the
+      // full code from the log; everywhere else the code is masked so real
+      // OTPs never land in logs. Production throws before reaching here.
+      if (this.config.get<string>('NODE_ENV') === 'test') {
+        this.logger.warn(`[DEV] OTP for ${this.maskPhone(phone)}: ${otp}`);
+      } else {
+        this.logger.warn(
+          `Development OTP fallback for ${this.maskPhone(phone)}: ${this.maskOtp(otp)}`,
+        );
+      }
       return;
     }
 
@@ -37,7 +41,7 @@ export class OtpDeliveryService {
       },
       body: JSON.stringify({
         to: `+91${phone}`,
-        message: `Your QuickNest verification OTP is ${otp}. It expires in 5 minutes.`,
+        message: `Your EzyHotels verification OTP is ${otp}. It expires in 5 minutes.`,
       }),
     });
 
@@ -52,5 +56,12 @@ export class OtpDeliveryService {
       return '*'.repeat(phone.length);
     }
     return `${phone.slice(0, 2)}******${phone.slice(-2)}`;
+  }
+
+  private maskOtp(otp: string): string {
+    if (otp.length <= 2) {
+      return '*'.repeat(otp.length);
+    }
+    return `******${otp.slice(-2)}`;
   }
 }

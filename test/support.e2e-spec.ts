@@ -6,6 +6,7 @@ import request from 'supertest';
 import { PrismaService } from '../src/modules/database/prisma.service';
 import { createTestApp } from './utils/test-app';
 import { resetDatabase } from './utils/reset-database';
+import { e2eSessionId } from './utils/e2e-session';
 
 /**
  * E2E for the support system: any user can raise/track tickets; the agent
@@ -33,14 +34,15 @@ describe('Support (e2e)', () => {
     phone += 1;
     return prisma.user.create({
       data: {
-        phone: String(phone), email: `u${phone}@quicknest.test`, passwordHash: 'x',
+        phone: String(phone), email: `u${phone}@ezyhotels.test`, passwordHash: 'x',
         globalRole: role, status: UserStatus.active, isPhoneVerified: true, isEmailVerified: true,
       },
     });
   }
-  function tokenFor(u: User): Promise<string> {
+  async function tokenFor(u: User): Promise<string> {
+    const sessionId = await e2eSessionId(prisma, u.id);
     return jwt.signAsync(
-      { id: u.id, phone: u.phone, globalRole: u.globalRole, sessionId: 'e2e' },
+      { id: u.id, phone: u.phone, globalRole: u.globalRole, sessionId },
       { secret: config.getOrThrow<string>('JWT_ACCESS_SECRET'), expiresIn: 900, algorithm: 'HS256' },
     );
   }

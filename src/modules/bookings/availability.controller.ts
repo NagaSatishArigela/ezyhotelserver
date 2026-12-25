@@ -8,7 +8,7 @@ import { AvailabilityQueryDto } from './dto/availability-query.dto';
 export class AvailabilityController {
   constructor(private readonly bookings: BookingsService) {}
 
-  @ApiOperation({ summary: 'Get booked intervals for a room type on a given date' })
+  @ApiOperation({ summary: 'Free rooms of a room type per IST hour of a day (approved properties only)' })
   @Get(':propertyId/availability')
   getAvailability(
     @Param('propertyId', ParseUUIDPipe) propertyId: string,

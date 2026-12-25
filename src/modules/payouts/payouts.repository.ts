@@ -30,6 +30,18 @@ export interface OwnerItemRow {
   released_at: Date | null;
 }
 
+/**
+ * jsonb_to_recordset matches JSON keys to the column list by name, so the
+ * rows must use the snake_case names declared in the AS b(...) clause. The
+ * camelCase objects used in TypeScript produced all-NULL rows (NOT NULL
+ * violation → payout generation failed with a 500).
+ */
+export function linkRowsJson(bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[]): string {
+  return JSON.stringify(
+    bookings.map((b) => ({ booking_id: b.bookingId, owner_gross_paise: b.ownerGrossPaise, tds_paise: b.tdsPaise })),
+  );
+}
+
 @Injectable()
 export class PayoutsRepository {
   constructor(private readonly prisma: PrismaService) {}
@@ -140,6 +152,18 @@ export class PayoutsRepository {
     }) as Promise<(PayoutItem & { batch: PayoutBatch; bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[] }) | null>;
   }
 
+  /**
+   * Completed APP bookings in the cycle that are not yet in a payout.
+   *
+   * M11: walk-ins (source = 'walk_in') are excluded — their money was taken at
+   * the desk and is already with the hotel (ledger account hotel_collected).
+   * Desk extensions of app bookings never fold into base_amount_paise, so they
+   * are excluded too. Walk-in commission (PlatformSettings.walkInCommissionPct,
+   * 0 at launch) is recorded as owner_payable debits with memo
+   * 'walk_in_commission'; netting it from the next payout is NOT done yet
+   * (TODO: subtract unsettled walk_in_commission per property in
+   * PayoutsService.generateBatch before the rate goes above 0).
+   */
   async getCompletedBookingsForCycle(cycleStart: Date, cycleEnd: Date): Promise<CompletedBookingRow[]> {
     return this.prisma.$queryRaw<CompletedBookingRow[]>`
       SELECT
@@ -151,6 +175,7 @@ export class PayoutsRepository {
         COALESCE(b.refund_amount_paise, 0) AS refund_amount_paise
       FROM bookings.bookings b
       WHERE b.status = 'completed'
+        AND b.source = 'app'
         AND b.check_out_at >= ${cycleStart}
         AND b.check_out_at <= ${cycleEnd}
         AND NOT EXISTS (
@@ -191,7 +216,7 @@ export class PayoutsRepository {
         await tx.$executeRaw`
           INSERT INTO payouts.payout_booking_links (id, payout_item_id, booking_id, owner_gross_paise, tds_paise)
           SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise
-          FROM jsonb_to_recordset(${JSON.stringify(item.bookings)}::jsonb)
+          FROM jsonb_to_recordset(${linkRowsJson(item.bookings)}::jsonb)
             AS b(booking_id text, owner_gross_paise int, tds_paise int)
           ON CONFLICT (booking_id) DO NOTHING
         `;
@@ -241,7 +266,7 @@ export class PayoutsRepository {
         await tx.$executeRaw`
           INSERT INTO payouts.payout_booking_links (id, payout_item_id, booking_id, owner_gross_paise, tds_paise)
           SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise
-          FROM jsonb_to_recordset(${JSON.stringify(item.bookings)}::jsonb)
+          FROM jsonb_to_recordset(${linkRowsJson(item.bookings)}::jsonb)
             AS b(booking_id text, owner_gross_paise int, tds_paise int)
           ON CONFLICT (booking_id) DO NOTHING
         `;

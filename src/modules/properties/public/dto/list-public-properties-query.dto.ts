@@ -2,6 +2,7 @@ import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   IsIn,
+  IsEnum,
   IsISO8601,
   IsInt,
   IsNumberString,
@@ -11,7 +12,7 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { BookingType } from '@prisma/client';
+import { BookingType, PropertyType } from '@prisma/client';
 
 export type PublicPropertySortParam = 'relevance' | 'price_asc' | 'price_desc' | 'newest';
 
@@ -43,6 +44,11 @@ export class ListPublicPropertiesQueryDto {
   @IsString()
   @MaxLength(100)
   city?: string;
+
+  @ApiPropertyOptional({ enum: PropertyType })
+  @IsOptional()
+  @IsEnum(PropertyType)
+  propertyType?: PropertyType;
 
   @ApiPropertyOptional({ description: 'Minimum hourly rate in paise', minimum: 0 })
   @IsOptional()
@@ -86,6 +92,15 @@ export class ListPublicPropertiesQueryDto {
   @IsOptional()
   @IsIn([BookingType.hourly, BookingType.fullday])
   bookingType?: BookingType;
+
+  @ApiPropertyOptional({
+    enum: [1, 2],
+    description: 'Only hotels that take short stays: minimum stay at most this many hours (1 or 2)',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsIn([1, 2])
+  minHoursMax?: number;
 
   @ApiPropertyOptional({ enum: ['relevance', 'price_asc', 'price_desc', 'newest'] })
   @IsOptional()

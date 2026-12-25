@@ -10,6 +10,7 @@ import {
   DOMAIN_EVENTS,
 } from '../../../common/events/domain-events';
 import { TypedEventEmitter } from '../../../common/events/typed-event-emitter.service';
+import { istDateTimeLabel } from '../../../common/time/ist';
 import { NotificationsRepository } from '../notifications.repository';
 
 const OWNER_BOOKINGS_URL = '/owner/dashboard/bookings';
@@ -51,10 +52,12 @@ export class BookingStatusListener implements OnModuleInit {
       propertyId: payload.hotelId,
       type: NotificationType.booking_update,
       title: 'New booking confirmed',
-      body: `Booking ${payload.bookingRef} has been confirmed for ${new Date(payload.checkIn).toLocaleString('en-IN')}.`,
+      body: `Booking ${payload.bookingRef} has been confirmed for ${istDateTimeLabel(payload.checkIn)}.`,
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_confirmed',
@@ -73,6 +76,8 @@ export class BookingStatusListener implements OnModuleInit {
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_cancelled',
@@ -113,6 +118,8 @@ export class BookingStatusListener implements OnModuleInit {
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_voided',
@@ -127,10 +134,13 @@ export class BookingStatusListener implements OnModuleInit {
       propertyId: payload.hotelId,
       type: NotificationType.booking_update,
       title: 'Refund issued',
-      body: `Booking ${payload.bookingRef} - a ${payload.isPartial ? 'partial' : 'full'} refund of ₹${(payload.amountPaise / 100).toFixed(2)} was issued.`,
+      body: `Booking ${payload.bookingRef} - a ${payload.isPartial ? 'partial' : 'full'} refund of ₹${(payload.amountPaise / 100).toFixed(2)} was issued${payload.refundedBy ? ` by ${payload.refundedBy}` : ''}. Reason: ${payload.reason}.`,
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    // A cancellation's own email already states the refund.
+    if (!payload.guestUserId || payload.notifyGuest === false) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_refunded',
@@ -145,10 +155,12 @@ export class BookingStatusListener implements OnModuleInit {
       propertyId: payload.hotelId,
       type: NotificationType.booking_update,
       title: 'Booking extended',
-      body: `Booking ${payload.bookingRef} was extended to ${new Date(payload.newCheckOutAt).toLocaleString('en-IN')}.`,
+      body: `Booking ${payload.bookingRef} was extended to ${istDateTimeLabel(payload.newCheckOutAt)}.`,
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
+    // Walk-in guests have no app account (guestUserId null): nothing to send.
+    if (!payload.guestUserId) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_extended',

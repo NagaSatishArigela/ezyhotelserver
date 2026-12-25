@@ -1,3 +1,6 @@
+import { normalizeReceptionMobile, normalizeReceptionLandline } from './reception-contact';
+import { Transform, Type } from 'class-transformer';
+import { OtherAccommodationDto } from './accommodation.dto';
 import { ApiProperty } from '@nestjs/swagger';
 import {
   BookingPolicy,
@@ -6,13 +9,17 @@ import {
   PropertyType,
 } from '@prisma/client';
 import {
+  ValidateNested,
+  Matches,
   IsEnum,
   IsOptional,
   IsString,
-  Matches,
   MaxLength,
   MinLength,
+  ValidateBy,
+  IsObject,
 } from 'class-validator';
+import { propertyDetailsErrors, requiredBookingPolicy, type PropertyDetails } from '../constants/property-details';
 import { StripTags } from '../../../common/decorators/strip-tags.decorator';
 
 /**
@@ -30,21 +37,54 @@ export class Step1BasicsDto {
   @IsEnum(PropertyType)
   propertyType: PropertyType;
 
+  @ApiProperty({ required: false, description: 'Required at submission for all services; receives property notifications and status updates' })
+  @IsOptional()
+  @Transform(({ value }) => normalizeReceptionMobile(value))
+  @IsString()
+  @Matches(/^[6-9]\d{9}$/, { message: 'Enter a valid 10-digit reception mobile number' })
+  receptionMobile?: string;
+
+  @ApiProperty({ required: false, description: 'Optional reception landline including STD code' })
+  @IsOptional()
+  @Transform(({ value }) => normalizeReceptionLandline(value))
+  @IsString()
+  @Matches(/^\+?\d{6,15}$/, { message: 'Enter a valid reception landline including STD code' })
+  receptionLandline?: string | null;
+
+  @ApiProperty({ required: false, type: OtherAccommodationDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => OtherAccommodationDto)
+  otherAccommodation?: OtherAccommodationDto;
+
   @ApiProperty({ enum: BookingPolicy })
   @IsEnum(BookingPolicy)
+  @ValidateBy({ name: 'propertyBookingPolicy', validator: {
+    validate: (value, args) => {
+      const expected = requiredBookingPolicy((args?.object as Step1BasicsDto).propertyType);
+      return !expected || value === expected;
+    },
+    defaultMessage: () => 'PG supports full-day bookings only; banquets support hourly bookings only',
+  } })
   bookingPolicy: BookingPolicy;
+
+  @ApiProperty({ required: false, type: Object })
+  @IsOptional()
+  @IsObject()
+  @ValidateBy({ name: 'propertyDetails', validator: {
+    validate: (value, args) => propertyDetailsErrors((args?.object as Step1BasicsDto).propertyType, value).length === 0,
+    defaultMessage: args => propertyDetailsErrors((args?.object as Step1BasicsDto).propertyType, args?.value).join('; '),
+  } })
+  propertyDetails?: PropertyDetails;
 
   @ApiProperty({ enum: BusinessEntity })
   @IsEnum(BusinessEntity)
   businessEntity: BusinessEntity;
 
-  @ApiProperty({ minLength: 2, maxLength: 50 })
+  @ApiProperty({ minLength: 1, maxLength: 50 })
   @IsString()
-  @MinLength(2)
+  @MinLength(1)
   @MaxLength(50)
-  @Matches(/^[A-Za-z][A-Za-z .'-]*$/, {
-    message: "ownerFirstName may contain letters, spaces, hyphens, apostrophes and dots",
-  })
   ownerFirstName: string;
 
   @ApiProperty({ required: false, maxLength: 50 })
@@ -53,14 +93,12 @@ export class Step1BasicsDto {
   @MaxLength(50)
   ownerMiddleName?: string;
 
-  @ApiProperty({ minLength: 2, maxLength: 50 })
+  @ApiProperty({ required: false, minLength: 1, maxLength: 50 })
+  @IsOptional()
   @IsString()
-  @MinLength(2)
+  @MinLength(1)
   @MaxLength(50)
-  @Matches(/^[A-Za-z][A-Za-z .'-]*$/, {
-    message: "ownerLastName may contain letters, spaces, hyphens, apostrophes and dots",
-  })
-  ownerLastName: string;
+  ownerLastName?: string;
 
   @ApiProperty({ enum: PropertyCategory })
   @IsEnum(PropertyCategory)

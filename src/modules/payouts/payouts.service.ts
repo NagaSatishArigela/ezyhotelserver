@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   LedgerAccount,
   LedgerDirection,
@@ -6,6 +6,8 @@ import {
   PayoutBatchStatus,
   PayoutItem,
   PayoutItemStatus,
+  Prisma,
+  PropertyRole,
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
@@ -116,9 +118,18 @@ export class PayoutsService {
     );
 
     // Atomically create the batch record, upsert all items, and update totals.
-    const batch = await this.repo.createBatchAtomic(
-      batchRef, cycleStart, cycleEnd, items, totalGross, totalTds, totalNet,
-    );
+    let batch: PayoutBatch;
+    try {
+      batch = await this.repo.createBatchAtomic(
+        batchRef, cycleStart, cycleEnd, items, totalGross, totalTds, totalNet,
+      );
+    } catch (err) {
+      // batchRef is per cycle-end day and unique: a second run is a conflict, not a 500.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException(`A payout batch for the cycle ending ${cycleEnd.toISOString().slice(0, 10)} already exists.`);
+      }
+      throw err;
+    }
 
     return { batchId: batch.id, batchRef, itemCount: items.length, totalNetPaise: totalNet };
   }
@@ -231,6 +242,18 @@ export class PayoutsService {
 
   async adminSummary(): Promise<{ pendingBatches: number; onHoldItems: number; releasedMtdPaise: number; tdsMtdPaise: number }> {
     return this.repo.adminSummary();
+  }
+
+  /**
+   * Payouts are owner-only (M11 contract, "Manager access"). A manager or
+   * staff account that owns no property of its own gets 403, not an empty list.
+   */
+  async assertPropertyOwner(userId: string): Promise<void> {
+    const [owned, ownerRoles] = await Promise.all([
+      this.prisma.property.count({ where: { ownerId: userId } }),
+      this.prisma.userPropertyRole.count({ where: { userId, role: PropertyRole.OWNER } }),
+    ]);
+    if (owned + ownerRoles === 0) throw new ForbiddenException('Payouts are only available to property owners.');
   }
 
   async ownerListPayouts(ownerId: string, query: ListPayoutsQueryDto): Promise<{ items: OwnerPayoutSummary[]; total: number; page: number; limit: number }> {

@@ -21,7 +21,7 @@ export interface AdminBookingRow {
   property_id: string;
   room_type_id: string;
   owner_id: string;
-  guest_id: string;
+  guest_id: string | null;
   booking_type: BookingType;
   check_in_at: Date;
   check_out_at: Date;

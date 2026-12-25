@@ -48,7 +48,7 @@ export class PropertyStatusListener implements OnModuleInit {
       propertyId: payload.hotelId,
       type: NotificationType.approval,
       title: 'Your property is now live!',
-      body: 'Congratulations! Your property has been approved and is now live on PayPerHour.',
+      body: 'Congratulations! Your property has been approved and is now live on EzyHotels.',
       actionUrl: DASHBOARD_URL,
     });
 
