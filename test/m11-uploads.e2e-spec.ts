@@ -86,7 +86,7 @@ describe('M11 uploads (e2e)', () => {
     expect((await put(res.body.uploadUrl, 'image/png', PNG)).status).toBe(409);
   });
 
-  it('document: presign → PUT → GET needs a JWT and an owner/manager role on that property', async () => {
+  it('document: presign → PUT → GET needs a JWT and the OWNER role on that property (or an admin)', async () => {
     const res = await presign(owner, { kind: 'document', fileName: 'gst.pdf', contentType: 'application/pdf', size: PDF.length }, 200);
     expect(res.body.key).toMatch(new RegExp(`^documents/${property.id}/[0-9a-f-]{36}\\.pdf$`));
     const stored = await put(res.body.uploadUrl, 'application/pdf', PDF).expect(200);
@@ -106,10 +106,13 @@ describe('M11 uploads (e2e)', () => {
     const ok = await f.http().get(docPath).set('Authorization', `Bearer ${await f.tokenFor(owner)}`).expect(200);
     expect(ok.headers['content-type']).toMatch(/application\/pdf/);
     expect(ok.headers['cache-control']).toMatch(/no-store/);
-    await f.http().get(docPath).set('Authorization', `Bearer ${await f.tokenFor(manager)}`).expect(200);
-    await f.http().get(docPath).set('Authorization', `Bearer ${await f.tokenFor(staff)}`).expect(200);
+    // KYC documents (PAN, GST, bank proof) are the owner's: managers and staff can't read them (H3).
+    await f.http().get(docPath).set('Authorization', `Bearer ${await f.tokenFor(manager)}`).expect(403);
+    await f.http().get(docPath).set('Authorization', `Bearer ${await f.tokenFor(staff)}`).expect(403);
     const admin = await f.createUser({ globalRole: GlobalRole.ADMIN });
     await f.http().get(docPath).set('Authorization', `Bearer ${await f.tokenFor(admin)}`).expect(200);
+    const superAdmin = await f.createUser({ globalRole: GlobalRole.SUPER_ADMIN });
+    await f.http().get(docPath).set('Authorization', `Bearer ${await f.tokenFor(superAdmin)}`).expect(200);
 
     // Path tricks are 404/400, never a file outside the property folder.
     const tricky = await f.http().get(`/uploads/documents/${property.id}/..%2F..%2Fpackage.json`).set('Authorization', `Bearer ${await f.tokenFor(owner)}`);

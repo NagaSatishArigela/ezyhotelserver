@@ -60,10 +60,12 @@ export class UploadsController {
     return this.uploads.receive(token, contentType, contentLength, request);
   }
 
-  @ApiOperation({ summary: 'Read a verification document (property owner/manager or admin only)' })
+  @ApiOperation({ summary: 'Read a verification (KYC) document: the property OWNER or ADMIN/SUPER_ADMIN only' })
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PropertyRoleGuard)
-  @PropertyRoles(PropertyRole.OWNER, PropertyRole.MANAGER)
+  // Security review H3: KYC documents (PAN, GST, bank proof) are the owner's.
+  // Managers and staff never read them; admins pass the guard for review.
+  @PropertyRoles(PropertyRole.OWNER)
   @Get('documents/:propertyId/:file')
   async document(
     @Param('propertyId', ParseUUIDPipe) propertyId: string,
