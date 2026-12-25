@@ -21,7 +21,7 @@ export class PublicBookingsController {
   @HttpCode(HttpStatus.OK)
   @Post(':propertyId/quote')
   quote(@Param('propertyId', ParseUUIDPipe) propertyId: string, @Body() dto: PublicQuoteDto) {
-    return this.bookings.getPublicQuote(propertyId, dto.roomTypeId, dto.hours);
+    return this.bookings.getPublicQuote(propertyId, dto.roomTypeId, dto.hours, dto.checkInAt);
   }
 
   @ApiOperation({ summary: 'Start times (30-min steps, IST) with the longest stay that fits' })

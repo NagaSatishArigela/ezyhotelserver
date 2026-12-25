@@ -92,6 +92,7 @@ function makeBooking(o: Record<string, unknown> = {}): any {
 
 function makePrisma(state: { booking: any; property: any; roomType: any; settings?: Record<string, unknown> }) {
   const prisma: any = {
+    priceRule: { findMany: jest.fn(async () => (state as any).priceRules ?? []) },
     booking: {
       findFirst: jest.fn(async (args: any) => {
         const w = args.where;
@@ -384,6 +385,27 @@ describe('walk-ins', () => {
     expect(history).toContain('ID recorded: Aadhaar');
     expect(history).not.toMatch(/1187/);
     expect(prisma.anomaly.create).not.toHaveBeenCalled();
+  });
+
+  it('prices a walk-in with today\'s festival price and keeps it on the booking', async () => {
+    const ctx = setup({ booking: null });
+    const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+    (ctx.state as any).priceRules = [
+      {
+        id: 'rule-1', name: 'Diwali', roomTypeId: null, mode: 'percent', percent: 25,
+        hourlyRatePaise: null, fulldayRatePaise: null, isActive: true,
+        startsOn: new Date(`${today}T00:00:00Z`), endsOn: new Date(`${today}T00:00:00Z`),
+      },
+    ];
+    await ctx.actions.createWalkIn(PROP, dto(), manager);
+    const data = ctx.prisma.booking.create.mock.calls[0][0].data;
+    // 5 h × ₹500 (₹400 + 25%) = ₹2,500; festival day price ₹3,250 ≤ ₹7,500 → GST 5 %
+    expect(data).toMatchObject({ baseAmountPaise: 250000, gstAmountPaise: 12500, totalAmountPaise: 262500 });
+    expect(data.pricingSnapshot).toMatchObject({
+      hourlyRatePaise: 50000,
+      fulldayRatePaise: 325000,
+      priceRule: { id: 'rule-1', name: 'Diwali' },
+    });
   });
 
   it('nets a walk-in commission from the owner when the rate is above 0', async () => {

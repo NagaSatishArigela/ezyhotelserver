@@ -1,5 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsInt, IsUUID, Matches, Max, Min } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsISO8601, IsInt, IsOptional, IsUUID, Matches, Max, Min } from 'class-validator';
 
 /** POST /public/properties/:propertyId/quote */
 export class PublicQuoteDto {
@@ -12,6 +12,11 @@ export class PublicQuoteDto {
   @Min(1)
   @Max(720)
   hours: number;
+
+  @ApiPropertyOptional({ description: 'Planned check-in (ISO time). Festival prices go by its IST date; default now.' })
+  @IsOptional()
+  @IsISO8601()
+  checkInAt?: string;
 }
 
 /** GET /public/properties/:propertyId/availability?roomTypeId&date */

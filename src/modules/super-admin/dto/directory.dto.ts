@@ -1,6 +1,8 @@
 import { GlobalRole, UserStatus } from '@prisma/client';
 import {
   IsBoolean,
+  IsNumber,
+  ValidateIf,
   IsEnum,
   IsInt,
   IsOptional,
@@ -22,4 +24,13 @@ export class UpdatePlatformUserDto {
 }
 export class HotelStatusDto {
   @IsBoolean() suspended: boolean;
+}
+
+/** A hotel's own commission rate (0 to 30, two decimals), or null for the platform default. */
+export class HotelCommissionDto {
+  @ValidateIf((_o, v) => v !== null)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(30)
+  commissionPct: number | null;
 }

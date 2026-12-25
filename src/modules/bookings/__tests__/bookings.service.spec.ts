@@ -166,6 +166,7 @@ describe(BookingsService.name, () => {
     booking: { findMany: jest.fn() },
     userPropertyRole: { findFirst: jest.fn() },
     roomType: { findMany: jest.fn(async () => [] as unknown[]) },
+    priceRule: { findMany: jest.fn(async () => [] as unknown[]) },
   };
   // Legacy check-in/out callers (M11: the desk checks guests in, not the guest).
   const OWNER_DESK = { id: 'owner-1', globalRole: GlobalRole.USER };

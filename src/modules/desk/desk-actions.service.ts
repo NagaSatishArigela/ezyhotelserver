@@ -577,7 +577,7 @@ export class DeskActionsService {
     const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
     const property = await this.repo.propertyOrThrow(propertyId);
     const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const q = await this.priceExtension(booking, rt, cfg, hours);
     const newCheckOutAt = new Date(booking.checkOutAt.getTime() + hours * HOUR_MS);
     const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
@@ -605,7 +605,7 @@ export class DeskActionsService {
     const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
     const property = await this.repo.propertyOrThrow(propertyId);
     const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const q = await this.priceExtension(booking, rt, cfg, dto.hours);
     if (q.totalPaise > 0 && !dto.payment?.method) {
       throw new BadRequestException('Pick how the guest paid: cash, the hotel’s UPI or the hotel’s card machine.');
@@ -820,9 +820,12 @@ export class DeskActionsService {
     const guest = validateWalkInGuest(dto);
     if ('error' in guest) throw new BadRequestException(guest.error);
 
+    // Festival prices go by today's IST date; the booking keeps them.
+    const priced = await this.pricing.roomOn(rt, new Date(), cfg);
     let quote: Quote;
     try {
-      quote = this.pricing.quoteWith(cfg, rt, dto.hours, { walkIn: true });
+      quote = this.pricing.quoteWith(cfg, priced.room, dto.hours, { walkIn: true });
+      if (priced.rule) quote.snapshot = { ...quote.snapshot, priceRule: priced.rule };
     } catch (err) {
       if (err instanceof PricingError) throw new BadRequestException(err.message);
       throw err;

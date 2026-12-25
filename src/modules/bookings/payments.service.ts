@@ -271,7 +271,7 @@ export class PaymentsService {
   /** POST /bookings/:id/extend/quote */
   async quoteExtension(bookingId: string, guestId: string, hours: number): Promise<ExtensionQuoteView> {
     const { booking, property, roomType } = await this.loadExtendable(bookingId, guestId);
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     const available = await this.isExtensionFree(booking, roomType, priced.newBlockedUntil);
     return this.toQuoteView(booking, priced, available);
@@ -284,7 +284,7 @@ export class PaymentsService {
    */
   async createExtensionOrder(bookingId: string, guestId: string, hours: number) {
     const { booking, property, roomType } = await this.loadExtendable(bookingId, guestId);
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     const available = await this.isExtensionFree(booking, roomType, priced.newBlockedUntil);
     if (!available) {
@@ -396,7 +396,7 @@ export class PaymentsService {
       throw new BadRequestException('Payment verification failed.');
     }
 
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     if (priced.quote.totalPaise !== payment.amountPaise) {
       // TODO(gateway refund): money was captured by the gateway; refund it once a live gateway exists.

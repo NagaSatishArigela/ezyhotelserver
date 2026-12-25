@@ -25,6 +25,8 @@ function buildUser(overrides: Partial<User> & { id: string }): User {
 function buildSettings(overrides: Partial<PlatformSettings> = {}): PlatformSettings {
   return {
     id: 'singleton',
+    festivalMaxRaisePct: 50,
+    festivalPresetPercents: [10, 20, 30],
     commissionPct: new Decimal('15.00'),
     tdsPct: new Decimal('1.00'),
     payoutDayOfWeek: 1,
@@ -214,6 +216,14 @@ describe(SuperAdminService.name, () => {
   });
 
   describe('updateSettings', () => {
+    it('refuses ready-made festival increases above the limit, and sorts them', async () => {
+      repo.getSettings.mockResolvedValue(buildSettings());
+      await expect(service.updateSettings({ festivalMaxRaisePct: 25 }, CALLER_ID)).rejects.toThrow(/above the 25% limit \(30%\)/);
+      repo.updateSettings.mockResolvedValue(buildSettings());
+      await service.updateSettings({ festivalPresetPercents: [30, 5, 15] }, CALLER_ID);
+      expect(repo.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ festivalPresetPercents: [5, 15, 30] }));
+    });
+
     it('passes dto fields and callerId to the repository', async () => {
       const updated = buildSettings({ commissionPct: new Decimal('18.00'), updatedBy: CALLER_ID });
       repo.updateSettings.mockResolvedValue(updated);

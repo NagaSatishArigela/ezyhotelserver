@@ -114,7 +114,14 @@ export function lengthBucket(hours: number): LengthBucket {
   return 'multi-day';
 }
 
-export type PublicQuoteView = PublicQuote & { minHours: number; maxHours: number };
+export type PublicQuoteView = PublicQuote & {
+  minHours: number;
+  maxHours: number;
+  /** Festival price rule that set this price, if any (by check-in date). */
+  festival: { name: string } | null;
+  /** The same stay at normal prices, when a festival price applies. */
+  normalTotalPaise: number | null;
+};
 
 @Injectable()
 export class BookingsService {
@@ -171,15 +178,51 @@ export class BookingsService {
     return previewPrices(input, cfg, cfg.commissionPct);
   }
 
-  /** POST /public/properties/:propertyId/quote */
-  async getPublicQuote(propertyId: string, roomTypeId: string, hours: number): Promise<PublicQuoteView> {
-    const { property, roomType } = await this.findBookable(propertyId, roomTypeId);
+  /**
+   * GET /pricing/commission — what the platform keeps on app bookings: the
+   * hotel's own rate when the super admin set one, otherwise the default.
+   */
+  async commissionFor(
+    user: { id: string; globalRole: GlobalRole },
+    propertyId?: string,
+  ): Promise<{ commissionPct: number; defaultPct: number; isHotelRate: boolean; walkInCommissionPct: number }> {
     const cfg = await this.pricing.getConfig();
+    let hotelCfg = cfg;
+    if (propertyId) {
+      const { property, membership } = await this.access.context(user.id, propertyId);
+      const admin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
+      if (!property) throw new NotFoundException('Property not found');
+      if (!admin && property.ownerId !== user.id && !membership) throw new ForbiddenException('Not your property');
+      hotelCfg = this.pricing.forProperty(cfg, property);
+    }
+    return {
+      commissionPct: hotelCfg.commissionPct,
+      defaultPct: cfg.commissionPct,
+      isHotelRate: !!hotelCfg.hotelCommission,
+      walkInCommissionPct: cfg.walkInCommissionPct,
+    };
+  }
+
+  /** POST /public/properties/:propertyId/quote */
+  async getPublicQuote(propertyId: string, roomTypeId: string, hours: number, checkInAt?: string): Promise<PublicQuoteView> {
+    const { property, roomType } = await this.findBookable(propertyId, roomTypeId);
+    const cfg = await this.pricing.configFor(property);
     const limits = this.limitsFor(property, roomType, cfg);
     const problem = stayLengthProblem(hours, limits);
     if (problem) throw new BadRequestException(problem);
-    const q = this.quoteOrThrow(cfg, roomType, hours);
-    return { ...publicQuote(q), minHours: limits.minHours, maxHours: limits.maxHours };
+    // Festival prices go by the check-in date; without one, today's prices.
+    const at = checkInAt ? new Date(checkInAt) : new Date();
+    if (Number.isNaN(at.getTime())) throw new BadRequestException('Invalid checkInAt');
+    const priced = await this.pricing.roomOn(roomType, at, cfg);
+    const q = this.quoteOrThrow(cfg, priced.room, hours);
+    const normal = priced.rule ? this.quoteOrThrow(cfg, roomType, hours) : null;
+    return {
+      ...publicQuote(q),
+      minHours: limits.minHours,
+      maxHours: limits.maxHours,
+      festival: priced.rule ? { name: priced.rule.name } : null,
+      normalTotalPaise: normal ? normal.totalPaise : null,
+    };
   }
 
   /** GET /public/properties/:propertyId/availability — longest stay per 30-min start time. */
@@ -191,10 +234,12 @@ export class BookingsService {
     const buffer = property.cleaningBufferMinutes;
     const horizon = slotsHorizon(date, limits.maxHours, buffer);
     const intervals = await blockedIntervals(this.prisma, roomType.id, horizon.from, horizon.to);
+    // Every start time on one IST date shares that date's festival price.
+    const priced = await this.pricing.roomOn(roomType, new Date(`${date}T12:00:00+05:30`), cfg);
     const slots = availabilitySlots({
       date,
       now: new Date(),
-      room: roomType,
+      room: priced.room,
       sellable: sellableRooms(roomType),
       intervals,
       bufferMinutes: buffer,
@@ -203,7 +248,14 @@ export class BookingsService {
       checkinTo: property.checkinTo,
       nightDesk: property.nightDesk,
     });
-    return { date, roomTypeId, minHours: limits.minHours, maxHours: limits.maxHours, slots };
+    return {
+      date,
+      roomTypeId,
+      minHours: limits.minHours,
+      maxHours: limits.maxHours,
+      festival: priced.rule ? { name: priced.rule.name } : null,
+      slots,
+    };
   }
 
   // ─── App booking ──────────────────────────────────────────────────────────
@@ -223,7 +275,7 @@ export class BookingsService {
       throw new BadRequestException('This property has not configured a booking policy.');
     }
 
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const minHours = hotelMinHours(property, cfg.minBookingHours);
     const durationHours = this.resolveDurationHours(dto, minHours);
     this.assertBookingTypeAllowed(durationHours, property.bookingPolicy);
@@ -264,7 +316,11 @@ export class BookingsService {
     // Per-hour price with the full-day cap; GST by slab; commission from
     // settings. Commission is the platform's cut, DEDUCTED from the owner's
     // payout downstream — the guest is charged base + GST only.
-    const q = this.quoteOrThrow(cfg, roomType, durationHours);
+    // Festival prices go by the check-in date. The booking keeps these prices
+    // (pricing snapshot) whatever the owner changes later, extensions included.
+    const priced = await this.pricing.roomOn(roomType, checkInAt, cfg);
+    const q = this.quoteOrThrow(cfg, priced.room, durationHours);
+    if (priced.rule) q.snapshot = { ...q.snapshot, priceRule: priced.rule };
 
     const checkOutAt = new Date(checkInAt.getTime() + durationHours * HOUR_MS);
     const blockedUntil = new Date(checkOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);

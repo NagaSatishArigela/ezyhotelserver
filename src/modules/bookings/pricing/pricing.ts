@@ -70,6 +70,8 @@ export interface PricingSnapshot {
   gstThresholdPaise: number;
   gstRatePct: number;
   commissionPct: number;
+  /** Festival price rule the stay was priced with (by check-in date), if any. */
+  priceRule?: { id: string; name: string };
 }
 
 function assertWholeHours(hours: number): void {
