@@ -1,3 +1,5 @@
+import { publicUploads } from './modules/uploads/public-uploads.middleware';
+import { join } from 'path';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
@@ -8,7 +10,6 @@ import { AppModule } from './app.module';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { CacheControlInterceptor } from './common/interceptors/cache-control.interceptor';
-import { servePublicPhotos } from './common/http/public-photos';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -51,8 +52,9 @@ async function bootstrap(): Promise<void> {
       callback(new Error(`Origin ${origin} is not allowed by CORS`), false);
     },
     credentials: true,
+    exposedHeaders: ['Retry-After', 'Retry-After-strict', 'Retry-After-upload'],
   });
-  servePublicPhotos(app);
+  app.use('/uploads', publicUploads(join(config.get<string>('UPLOAD_STORAGE_ROOT') ?? process.cwd(), 'uploads')));
 
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new RequestLoggingInterceptor(), new CacheControlInterceptor());
@@ -67,8 +69,8 @@ async function bootstrap(): Promise<void> {
 
   if (!isProduction) {
     const swaggerConfig = new DocumentBuilder()
-      .setTitle('QuickNest API')
-      .setDescription('Backend APIs for QuickNest hotel booking platform')
+      .setTitle('EzyHotels API')
+      .setDescription('Backend APIs for EzyHotels hotel booking platform')
       .setVersion('0.1.0')
       .addBearerAuth()
       .build();

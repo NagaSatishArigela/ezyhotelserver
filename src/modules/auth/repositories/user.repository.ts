@@ -14,7 +14,8 @@ export interface MyPropertyView {
 }
 
 const ROLE_RANK: Record<PropertyRole, number> = {
-  [PropertyRole.OWNER]: 3,
+  [PropertyRole.OWNER]: 4,
+  [PropertyRole.HOTEL_ADMIN]: 3,
   [PropertyRole.MANAGER]: 2,
   [PropertyRole.STAFF]: 1,
 };
@@ -104,11 +105,13 @@ export class UsersRepository {
     return this.prisma.session.findUnique({ where: { id } });
   }
 
-  // Fixed-window session expiry: rotate the refresh token hash atomically without extending expiresAt.
+  // Rotate the hash and expiry in one conditional update. This keeps token
+  // rotation replay-safe while allowing an explicit session extension.
   async rotateSessionRefreshToken(
     id: string,
     currentRefreshTokenHash: string,
     refreshTokenHash: string,
+    expiresAt: Date,
   ): Promise<boolean> {
     const result = await this.prisma.session.updateMany({
       where: {
@@ -117,7 +120,7 @@ export class UsersRepository {
         revokedAt: null,
         expiresAt: { gt: new Date() },
       },
-      data: { refreshTokenHash, revokedAt: null },
+      data: { refreshTokenHash, expiresAt, revokedAt: null },
     });
 
     return result.count === 1;
@@ -184,22 +187,7 @@ export class UsersRepository {
       select: { id: true },
     });
 
-    if (propertyRole) {
-      return true;
-    }
-
-    if (!roles.includes(PropertyRole.OWNER)) {
-      return false;
-    }
-
-    const ownedProperty = await this.prisma.property.findFirst({
-      where: {
-        id: propertyId,
-        ownerId: userId,
-      },
-      select: { id: true },
-    });
-
-    return Boolean(ownedProperty);
+    const property = await this.prisma.property.findFirst({ where: { id: propertyId, status: 'approved' }, select: { id: true } });
+    return Boolean(propertyRole && property);
   }
 }

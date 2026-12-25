@@ -41,6 +41,19 @@ export class FirebaseService {
       return false;
     }
 
+    // Placeholder values from .env.example are treated as "not configured".
+    const placeholder =
+      projectId.startsWith('your-') ||
+      clientEmail.startsWith('your-') ||
+      !privateKey.includes('-----BEGIN PRIVATE KEY-----') ||
+      privateKey.includes('...');
+    if (placeholder) {
+      this.logger.warn(
+        'Firebase auth is not configured. Set FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY.',
+      );
+      return false;
+    }
+
     try {
       admin.initializeApp({
         credential: admin.credential.cert({

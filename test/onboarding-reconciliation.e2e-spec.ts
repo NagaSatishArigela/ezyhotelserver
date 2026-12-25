@@ -6,6 +6,7 @@ import request from 'supertest';
 import { PrismaService } from '../src/modules/database/prisma.service';
 import { createTestApp } from './utils/test-app';
 import { resetDatabase } from './utils/reset-database';
+import { e2eSessionId } from './utils/e2e-session';
 
 /**
  * Regression coverage for the portal↔server onboarding contract
@@ -47,7 +48,7 @@ describe('Onboarding reconciliation (e2e)', () => {
     return prisma.user.create({
       data: {
         phone: String(phoneCounter),
-        email: `u${phoneCounter}@quicknest.test`,
+        email: `u${phoneCounter}@ezyhotels.test`,
         passwordHash: 'not-used-in-e2e',
         globalRole: role,
         status: UserStatus.active,
@@ -57,9 +58,10 @@ describe('Onboarding reconciliation (e2e)', () => {
     });
   }
 
-  function tokenFor(user: User): Promise<string> {
+  async function tokenFor(user: User): Promise<string> {
+    const sessionId = await e2eSessionId(prisma, user.id);
     return jwt.signAsync(
-      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId: 'e2e' },
+      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId },
       { secret: config.getOrThrow<string>('JWT_ACCESS_SECRET'), expiresIn: 900, algorithm: 'HS256' },
     );
   }
@@ -67,6 +69,7 @@ describe('Onboarding reconciliation (e2e)', () => {
   // ── Frozen-contract step payloads (docs/onboarding-contract.md) ──────────────
   const step1 = (bookingPolicy = 'both') => ({
     propertyName: 'Skyline Hourly Stay',
+    receptionMobile: '9876543210',
     propertyType: 'hotel',
     bookingPolicy,
     businessEntity: 'individual',
@@ -97,7 +100,7 @@ describe('Onboarding reconciliation (e2e)', () => {
     },
   });
   const step4 = { photos: [{ category: 'exterior', url: 'https://cdn.test/e.png', isPrimary: true, sortOrder: 0 }] };
-  const step5 = (documents: object[] = [{ type: 'fire_safety_cert', url: 'https://cdn.test/f.pdf' }]) => ({
+  const step5 = (documents: object[] = []) => ({
     legalBusinessName: 'Ravi Nair', pan: 'ABCDE1234F', bankAccountNumber: '123456789012',
     ifsc: 'HDFC0001234', accountHolderName: 'Ravi Nair', tcAccepted: true, formCAcknowledged: true, documents,
   });
@@ -171,16 +174,15 @@ describe('Onboarding reconciliation (e2e)', () => {
     expect(booking.body.totalAmountPaise).toBe(105000); // ₹500×2 + 5 % GST (day price ₹3,000 ≤ ₹7,500) = ₹1,050
   });
 
-  it('rejects submit without a fire-safety certificate (400, step 5)', async () => {
+  it('submits without the optional fire-safety certificate', async () => {
     const owner = await createUser();
     const ownerToken = await tokenFor(owner);
     const pid = await newDraft(ownerToken);
     await fillAll(ownerToken, pid, { s5: step5([]) });
 
     const res = await request(app.getHttpServer())
-      .post(`/properties/${pid}/submit`).set('Authorization', `Bearer ${ownerToken}`).expect(400);
-    expect(res.body.error.step).toBe(5);
-    expect(JSON.stringify(res.body.error.errors)).toContain('Fire safety certificate is required');
+      .post(`/properties/${pid}/submit`).set('Authorization', `Bearer ${ownerToken}`).expect(201);
+    expect(res.body.status).toBe('pending_review');
   });
 
   it('rejects submit when a room lacks the rate for the booking policy (400, step 3)', async () => {

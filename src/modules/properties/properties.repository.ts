@@ -1,3 +1,4 @@
+import { amenityAliases } from './constants/amenities';
 import { Injectable } from '@nestjs/common';
 import {
   BookingStatus,
@@ -8,6 +9,7 @@ import {
   PropertyPhoto,
   PropertyRole,
   PropertyStatus,
+  PropertyType,
   RoomType,
 } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
@@ -19,6 +21,7 @@ export type PublicPropertySort = 'relevance' | 'price_asc' | 'price_desc' | 'new
 export interface PublicPropertySearchParams {
   skip: number;
   take: number;
+  propertyType?: PropertyType;
   city?: string;
   q?: string;
   amenities?: string[];
@@ -209,8 +212,12 @@ export class PropertiesRepository {
       conditions.push(Prisma.sql`lower(p.city) = lower(${params.city})`);
     }
 
-    if (params.amenities && params.amenities.length > 0) {
-      conditions.push(Prisma.sql`p.amenities @> ${params.amenities}::text[]`);
+    if (params.propertyType) conditions.push(Prisma.sql`p.property_type::text = ${params.propertyType}`);
+    for (const amenity of params.amenities ?? []) {
+      conditions.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM unnest(p.amenities) AS entry(value)
+        WHERE lower(entry.value) = ANY(${amenityAliases(amenity)}::text[])
+      )`);
     }
 
     if (params.q) {
@@ -339,6 +346,16 @@ export class PropertiesRepository {
   // Cross-schema write (auth.user_property_roles): grants the draft creator
   // OWNER on their new property. No Prisma relation/FK - plain UUID columns,
   // same pattern as PropertyRoleGuard's existing cross-schema reads.
+  async approveWithOwner(propertyId: string, ownerId: string, adminId: string) {
+    return this.prisma.$transaction(async tx => {
+      const changed = await tx.property.updateMany({ where: { id: propertyId, status: PropertyStatus.pending_review }, data: { status: PropertyStatus.approved } });
+      if (!changed.count) return null;
+      await tx.userPropertyRole.upsert({ where: { userId_propertyId: { userId: ownerId, propertyId } }, create: { userId: ownerId, propertyId, role: PropertyRole.OWNER }, update: { role: PropertyRole.OWNER, hotelRoleId: null } });
+      await tx.propertyModerationLog.create({ data: { propertyId, adminId, action: ModerationAction.approved } });
+      return tx.property.findUniqueOrThrow({ where: { id: propertyId } });
+    });
+  }
+
   createOwnerRole(userId: string, propertyId: string): Promise<unknown> {
     return this.prisma.userPropertyRole.create({
       data: { userId, propertyId, role: PropertyRole.OWNER },

@@ -705,10 +705,13 @@ describe('pause is owner-only (guard metadata)', () => {
   it('a manager is forbidden on pause, allowed on out-of-order', async () => {
     const reflector = new Reflector();
     expect(reflector.get(PROPERTY_ROLES_KEY, DeskRoomsController.prototype.pause)).toEqual([PropertyRole.OWNER]);
-    const users: any = {
-      hasPropertyRole: jest.fn(async (_u: string, _p: string, roles: PropertyRole[]) => roles.includes(PropertyRole.MANAGER)),
+    // PropertyAccessService.authorize: a manager passes only where MANAGER is listed.
+    const access: any = {
+      authorize: jest.fn(async (_u: unknown, _p: string, _perm: unknown, _app: boolean, roles: string[]) => {
+        if (!roles.includes(PropertyRole.MANAGER)) throw new ForbiddenException('Insufficient hotel permission');
+      }),
     };
-    const guard = new PropertyRoleGuard(reflector, users);
+    const guard = new PropertyRoleGuard(reflector, access);
     const ctx = (handler: unknown): ExecutionContext =>
       ({
         getHandler: () => handler,

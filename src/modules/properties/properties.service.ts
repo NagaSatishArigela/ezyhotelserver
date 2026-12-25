@@ -22,7 +22,6 @@ import { BUSY_TRY_AGAIN_MESSAGE, BookingConflictError, TransactionBusyError } fr
 // Pure rate rules shared with the bookings module (no Nest/Prisma inside).
 import { validateRates } from '../bookings/pricing/pricing';
 import { ComplianceService, ComplianceSummary } from './compliance/compliance.service';
-import { REQUIRES_FSSAI } from './constants/amenities';
 import { PropertiesRepository, RoomRateRules, RoomUpdateOutcome } from './properties.repository';
 import { roomCountClashes } from './utils/room-count-guard';
 import {
@@ -42,14 +41,8 @@ import { validateStepPayload } from './utils/validate-step';
 
 const MAX_PHOTOS_PER_CATEGORY = 10;
 
-// businessEntity values for which a GSTIN is NOT required at submit time.
-const GSTIN_EXEMPT_ENTITIES: BusinessEntity[] = [
-  BusinessEntity.individual,
-  BusinessEntity.sole_proprietor,
-];
-
-// Entity -> extra compliance documents required at submit time (in addition
-// to the always-required fire_safety_cert and food-gated fssai_license).
+// Entity -> extra compliance documents required at submit time. Fire safety
+// and FSSAI certificates are optional supporting documents for submission.
 // individual / sole_proprietor require no extra entity documents.
 const ENTITY_REQUIRED_DOCUMENTS: Partial<Record<BusinessEntity, DocumentType[]>> = {
   [BusinessEntity.partnership]: [DocumentType.partnership_deed],
@@ -69,6 +62,11 @@ const ENTITY_REQUIRED_DOCUMENTS: Partial<Record<BusinessEntity, DocumentType[]>>
 
 // Human-readable labels for entity-document errors.
 const DOCUMENT_LABELS: Record<string, string> = {
+  [DocumentType.pan_card]: 'PAN card',
+  [DocumentType.id_proof]: 'Aadhaar front',
+  [DocumentType.rental_agreement]: 'Property ownership / lease proof',
+  [DocumentType.cancelled_cheque]: 'Cancelled cheque',
+  [DocumentType.trade_license]: 'Business licence',
   [DocumentType.partnership_deed]: 'Partnership deed',
   [DocumentType.llp_agreement]: 'LLP agreement',
   [DocumentType.incorporation_certificate]: 'Certificate of incorporation',
@@ -128,6 +126,8 @@ export interface StatusView {
 }
 
 export interface OwnerSettingsView {
+  receptionMobile: string | null;
+  receptionLandline: string | null;
   defaultCheckinTime: string | null;
   defaultCheckoutTime: string | null;
   minBookingHours: number | null;
@@ -179,7 +179,7 @@ export class PropertiesService {
       status: PropertyStatus.draft,
       amenities: [],
     });
-    await this.repo.createOwnerRole(ownerId, property.id);
+
     return { propertyId: property.id };
   }
 
@@ -194,7 +194,7 @@ export class PropertiesService {
       propertyId: property.id,
       status: property.status,
       draftStep: property.draftStep,
-      draftData: this.draftDataOf(property),
+      draftData: await this.applicationDataOf(property),
       compliance: await this.compliance.getSummary(propertyId),
     };
   }
@@ -220,19 +220,27 @@ export class PropertiesService {
     }
 
     const dtoClass = STEP_DTO_MAP[stepNum as 1 | 2 | 3 | 4];
-    const validated = await validateStepPayload(stepNum, dtoClass, body);
+    const validated = await validateStepPayload(stepNum, dtoClass, body, true);
 
-    if (stepNum === 3) {
+    if (stepNum === 3 && validated.rooms !== undefined) {
       this.assertAtLeastOneRoomCounted(stepNum, validated);
       await this.assertRoomRates(validated as unknown as Step3RoomsPoliciesDto);
     }
-    if (stepNum === 4) {
+    if (stepNum === 4 && validated.photos !== undefined) {
       this.assertPhotoCategoryLimits(stepNum, validated as unknown as Step4PhotosDto);
     }
 
+    const currentData = await this.applicationDataOf(property);
+    const currentStepData = currentData[`step${stepNum}`];
+    const mergedStepData = {
+      ...(currentStepData && typeof currentStepData === 'object' && !Array.isArray(currentStepData)
+        ? currentStepData as Record<string, unknown>
+        : {}),
+      ...validated,
+    };
     const draftData = {
-      ...this.draftDataOf(property),
-      [`step${stepNum}`]: validated,
+      ...currentData,
+      [`step${stepNum}`]: mergedStepData,
     };
     const draftStep = Math.max(property.draftStep ?? 0, stepNum);
 
@@ -240,7 +248,7 @@ export class PropertiesService {
       draftData: draftData as Prisma.InputJsonValue,
       draftStep,
     };
-    if (stepNum === 1) {
+    if (stepNum === 1 && typeof validated.propertyName === 'string') {
       // Keep the canonical `name` column in sync with step 1's
       // propertyName for listings/search before submission.
       const step1 = validated as unknown as Step1BasicsDto;
@@ -397,6 +405,8 @@ export class PropertiesService {
     }
 
     const data: Prisma.PropertyUpdateInput = {};
+    if (dto.receptionMobile !== undefined) data.receptionMobile = dto.receptionMobile;
+    if (dto.receptionLandline !== undefined) data.receptionLandline = dto.receptionLandline;
     if (dto.defaultCheckinTime !== undefined) data.defaultCheckinTime = dto.defaultCheckinTime;
     if (dto.defaultCheckoutTime !== undefined) data.defaultCheckoutTime = dto.defaultCheckoutTime;
     if (dto.minBookingHours !== undefined) data.minBookingHours = dto.minBookingHours;
@@ -431,6 +441,14 @@ export class PropertiesService {
    */
   async updateRoom(propertyId: string, roomId: string, dto: UpdateRoomDto): Promise<RoomType> {
     await this.findPropertyOrThrow(propertyId);
+    if (dto.maxOccupancy !== undefined) {
+      const room = (await this.repo.findRoomTypes(propertyId)).find((candidate) => candidate.id === roomId);
+      if (!room) throw new NotFoundException('Room not found for this property');
+      const beds = room.dormitory && typeof room.dormitory === 'object' && !Array.isArray(room.dormitory)
+        ? room.dormitory.totalBeds : undefined;
+      const limit = room.type === 'dorm' ? typeof beds === 'number' ? beds : 500 : 20;
+      if (dto.maxOccupancy > limit) throw new BadRequestException(`Maximum occupancy for this room is ${limit}`);
+    }
     const data: Prisma.RoomTypeUpdateInput = {};
     if (dto.count !== undefined) data.count = dto.count;
     if (dto.maxOccupancy !== undefined) data.maxOccupancy = dto.maxOccupancy;
@@ -487,6 +505,8 @@ export class PropertiesService {
 
   private toSettingsView(p: Property): OwnerSettingsView {
     return {
+      receptionMobile: p.receptionMobile ?? null,
+      receptionLandline: p.receptionLandline ?? null,
       defaultCheckinTime: p.defaultCheckinTime,
       defaultCheckoutTime: p.defaultCheckoutTime,
       minBookingHours: p.minBookingHours,
@@ -544,7 +564,7 @@ export class PropertiesService {
   // applies cross-step conditional requirements deferred from step-save
   // time, and converts wizard data into the columns/rows submission writes.
   private async validateAndMaterialize(property: Property): Promise<MaterializedSubmission> {
-    const draftData = this.draftDataOf(property);
+    const draftData = await this.applicationDataOf(property);
 
     const step1 = await this.validateStoredStep<Step1BasicsDto>(
       1,
@@ -580,6 +600,9 @@ export class PropertiesService {
       });
     }
 
+    if (!step1.receptionMobile) {
+      throw new BadRequestException({ step: 1, errors: [{ field: 'receptionMobile', constraints: ['Office Reception mobile number is required for all service categories'] }] });
+    }
     this.assertConditionalFields(step1, step3, compliance);
     await this.assertRoomRates(step3);
 
@@ -588,9 +611,10 @@ export class PropertiesService {
       .map((room) => ({
         type: room.type,
         count: room.count,
-        hourlyRatePaise: room.hourlyRate != null ? Math.round(room.hourlyRate * 100) : null,
-        fulldayRatePaise: room.fulldayRate != null ? Math.round(room.fulldayRate * 100) : null,
+        hourlyRatePaise: step1.bookingPolicy !== BookingPolicy.fullday && room.hourlyRate != null ? Math.round(room.hourlyRate * 100) : null,
+        fulldayRatePaise: step1.bookingPolicy !== BookingPolicy.hourly && room.fulldayRate != null ? Math.round(room.fulldayRate * 100) : null,
         maxOccupancy: room.maxOccupancy ?? null,
+        dormitory: room.type === 'dorm' && room.dormitory ? room.dormitory as unknown as Prisma.InputJsonValue : Prisma.DbNull,
       }));
 
     const photos = step4.photos.map((photo, index) => ({
@@ -602,7 +626,12 @@ export class PropertiesService {
 
     const propertyUpdate: Prisma.PropertyUpdateInput = {
       name: step1.propertyName,
+      receptionMobile: step1.receptionMobile,
+      receptionLandline: step1.receptionLandline ?? null,
       propertyType: step1.propertyType,
+      otherAccommodation: step1.propertyType === PropertyType.other && step1.otherAccommodation
+        ? step1.otherAccommodation as unknown as Prisma.InputJsonValue : Prisma.DbNull,
+      propertyDetails: step1.propertyDetails ?? {},
       bookingPolicy: step1.bookingPolicy,
       businessEntity: step1.businessEntity,
       ownerFirstName: step1.ownerFirstName,
@@ -687,6 +716,18 @@ export class PropertiesService {
         }
       });
 
+    step3.rooms.forEach((room, index) => {
+      if (step1.propertyType === PropertyType.dormitory && (!room.dormitory || room.type !== 'dorm' || room.maxOccupancy == null)) {
+        step3Errors.push({ field: `rooms[${index}].type`, constraints: ['Dormitory properties require dorm rooms with specifications and capacity'] });
+      }
+      if (room.type !== 'dorm' && (room.maxOccupancy ?? 0) > 20) {
+        step3Errors.push({ field: `rooms[${index}].maxOccupancy`, constraints: ['Maximum 20 guests per room'] });
+      }
+      if (room.type === 'dorm' && room.dormitory && (room.maxOccupancy ?? 0) > room.dormitory.totalBeds) {
+        step3Errors.push({ field: `rooms[${index}].maxOccupancy`, constraints: ['Room capacity cannot exceed total beds'] });
+      }
+    });
+
     if (step1.propertyType === PropertyType.banquet && step3.seatingCapacity == null) {
       step3Errors.push({
         field: 'seatingCapacity',
@@ -701,32 +742,8 @@ export class PropertiesService {
     const documentTypes = new Set(compliance.documents.map((document) => document.type));
     const step5Errors: Array<{ field: string; constraints: string[] }> = [];
 
-    // GSTIN is entity-only: required unless the entity is individual /
-    // sole_proprietor. compliance.gstinMasked is null when no GSTIN was stored.
-    if (!GSTIN_EXEMPT_ENTITIES.includes(step1.businessEntity) && !compliance.gstinMasked) {
-      step5Errors.push({
-        field: 'gstin',
-        constraints: [`GSTIN is required for ${step1.businessEntity} entities`],
-      });
-    }
-
-    if (!documentTypes.has(DocumentType.fire_safety_cert)) {
-      step5Errors.push({
-        field: 'documents',
-        constraints: ['Fire safety certificate is required'],
-      });
-    }
-
-    const fssaiIds = REQUIRES_FSSAI as readonly string[];
-    const requiresFssai = step3.amenities.some((amenity) => fssaiIds.includes(amenity));
-    if (requiresFssai && !documentTypes.has(DocumentType.fssai_license)) {
-      step5Errors.push({
-        field: 'documents',
-        constraints: ['FSSAI license is required for the selected amenities'],
-      });
-    }
-
-    // Entity -> required documents matrix.
+    // Contract §3/§4: no universal document gate. Only entity-specific
+    // compliance documents are required for submission.
     const requiredEntityDocs = ENTITY_REQUIRED_DOCUMENTS[step1.businessEntity] ?? [];
     for (const docType of requiredEntityDocs) {
       if (!documentTypes.has(docType)) {
@@ -791,6 +808,45 @@ export class PropertiesService {
         'Cannot edit this property while it is under review or approved',
       );
     }
+  }
+
+  /** Submitted applications store their baseline in canonical tables, not draftData.
+   * Overlay saved revision steps so unchanged sections survive partial revisions. */
+  private async applicationDataOf(property: Property): Promise<Record<string, unknown>> {
+    const draft = this.draftDataOf(property);
+    if (!property.submittedAt || property.status === PropertyStatus.draft) return draft;
+    const [rooms, photos] = await Promise.all([
+      this.repo.findRoomTypes(property.id), this.repo.findPhotos(property.id),
+    ]);
+    const defined = (data: Record<string, unknown>) => Object.fromEntries(
+      Object.entries(data).filter(([, value]) => value !== null && value !== undefined),
+    );
+    return {
+      step1: defined({ propertyName: property.name, propertyType: property.propertyType,
+        propertyDetails: property.propertyDetails,
+        receptionMobile: property.receptionMobile, receptionLandline: property.receptionLandline,
+        otherAccommodation: property.otherAccommodation,
+        bookingPolicy: property.bookingPolicy, businessEntity: property.businessEntity,
+        ownerFirstName: property.ownerFirstName, ownerMiddleName: property.ownerMiddleName,
+        ownerLastName: property.ownerLastName, category: property.category, description: property.description }),
+      step2: defined({ latitude: property.latitude === null ? null : Number(property.latitude),
+        longitude: property.longitude === null ? null : Number(property.longitude),
+        addressLine1: property.addressLine1, addressLine2: property.addressLine2,
+        city: property.city, state: property.state, pincode: property.pincode,
+        landmark: property.landmark, specialNote: property.specialNote }),
+      step3: defined({ rooms: rooms.map(room => defined({ type: room.type, count: room.count,
+        dormitory: room.dormitory,
+        maxOccupancy: room.maxOccupancy,
+        hourlyRate: room.hourlyRatePaise === null ? null : room.hourlyRatePaise / 100,
+        fulldayRate: room.fulldayRatePaise === null ? null : room.fulldayRatePaise / 100 })),
+        amenities: property.amenities, houseRules: property.houseRules,
+        minBookingHours: property.minBookingHours === null ? null : String(property.minBookingHours),
+        defaultCheckinTime: property.defaultCheckinTime, defaultCheckoutTime: property.defaultCheckoutTime,
+        seatingCapacity: property.seatingCapacity }),
+      step4: { photos: photos.map(photo => ({ category: photo.category, url: photo.url,
+        isPrimary: photo.isPrimary, sortOrder: photo.sortOrder })) },
+      ...draft,
+    };
   }
 
   private draftDataOf(property: Property): Record<string, unknown> {

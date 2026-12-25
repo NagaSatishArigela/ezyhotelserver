@@ -13,7 +13,7 @@ jest.mock('firebase-admin', () => ({
 import { FirebaseService } from '../services/firebase.service';
 
 const config = (env: Record<string, string>) => ({ get: (k: string) => env[k] }) as never;
-const creds = { FIREBASE_PROJECT_ID: 'p', FIREBASE_CLIENT_EMAIL: 'e@x', FIREBASE_PRIVATE_KEY: 'bad-key' };
+const creds = { FIREBASE_PROJECT_ID: 'p', FIREBASE_CLIENT_EMAIL: 'e@x', FIREBASE_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----\\nbad\\n-----END PRIVATE KEY-----' };
 
 describe('FirebaseService (lazy init)', () => {
   beforeEach(() => {
@@ -36,6 +36,13 @@ describe('FirebaseService (lazy init)', () => {
     await expect(svc.verifyIdToken('t')).rejects.toThrow('Firebase is not configured');
     await expect(svc.verifyIdToken('t')).rejects.toThrow('Firebase is not configured');
     expect(cert).toHaveBeenCalledTimes(1); // tried once
+  });
+
+  it('treats .env.example placeholders as not configured, even in production', async () => {
+    const placeholders = { FIREBASE_PROJECT_ID: 'your-project-id', FIREBASE_CLIENT_EMAIL: 'your-client-email', FIREBASE_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----' };
+    const svc = new FirebaseService(config({ NODE_ENV: 'production', ...placeholders }));
+    expect(cert).not.toHaveBeenCalled();
+    await expect(svc.verifyIdToken('t')).rejects.toThrow('Firebase is not configured');
   });
 
   it('production: invalid credentials stop the boot', () => {

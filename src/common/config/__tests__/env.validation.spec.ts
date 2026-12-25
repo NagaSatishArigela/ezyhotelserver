@@ -11,9 +11,7 @@ function goodProductionEnv(): Record<string, string> {
     OTP_PEPPER: strong('otp'),
     VERIFICATION_TOKEN_PEPPER: strong('verify'),
     HMAC_LOOKUP_PEPPER: strong('lookup'),
-    UPLOAD_SIGNING_SECRET: strong('upload'),
     ENCRYPTION_KEY: 'a1'.repeat(32),
-    PUBLIC_API_URL: 'https://api.ezyhotels.example',
     ALLOWED_ORIGINS: 'https://portal.ezyhotels.example,https://ezyhotels.example',
     DATABASE_URL: 'postgresql://db/ezy',
     REDIS_URL: 'redis://cache:6379',
@@ -33,13 +31,13 @@ describe('validateEnv', () => {
     expect(validateEnv({ NODE_ENV: 'test' })).toEqual({ NODE_ENV: 'test' });
   });
 
-  it('refuses sandbox or missing payment provider in production', () => {
+  it('refuses the sandbox in production; no provider means checkout is disabled', () => {
     expect(() => validateEnv({ ...goodProductionEnv(), PAYMENT_PROVIDER: 'sandbox' })).toThrow(
       'PAYMENT_PROVIDER=sandbox is not allowed in production',
     );
     const env = goodProductionEnv();
     delete env.PAYMENT_PROVIDER;
-    expect(() => validateEnv(env)).toThrow('PAYMENT_PROVIDER must be set');
+    expect(productionConfigProblems(env)).toEqual([]);
   });
 
   it('refuses .env.example placeholders and short secrets', () => {
@@ -47,11 +45,9 @@ describe('validateEnv', () => {
       ...goodProductionEnv(),
       JWT_ACCESS_SECRET: 'change-me-access-secret-at-least-32-chars',
       OTP_PEPPER: 'short',
-      UPLOAD_SIGNING_SECRET: '',
     });
     expect(problems).toContain('JWT_ACCESS_SECRET still has the placeholder value from .env.example');
     expect(problems).toContain('OTP_PEPPER must be at least 32 characters');
-    expect(problems).toContain('UPLOAD_SIGNING_SECRET must be set');
   });
 
   it('requires distinct secrets', () => {
@@ -60,13 +56,11 @@ describe('validateEnv', () => {
       ...env,
       JWT_REFRESH_SECRET: env.JWT_ACCESS_SECRET,
       HMAC_LOOKUP_PEPPER: env.OTP_PEPPER,
-      UPLOAD_SIGNING_SECRET: env.JWT_ACCESS_SECRET,
     });
     expect(problems).toContain('JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different');
     expect(problems).toContain(
       'OTP_PEPPER, VERIFICATION_TOKEN_PEPPER and HMAC_LOOKUP_PEPPER must all be different',
     );
-    expect(problems).toContain('UPLOAD_SIGNING_SECRET must not reuse a JWT secret');
   });
 
   it('requires a 64-hex ENCRYPTION_KEY', () => {
@@ -76,13 +70,11 @@ describe('validateEnv', () => {
     }
   });
 
-  it('requires an https PUBLIC_API_URL and no wildcard CORS origin', () => {
+  it('refuses a wildcard CORS origin', () => {
     const problems = productionConfigProblems({
       ...goodProductionEnv(),
-      PUBLIC_API_URL: 'http://localhost:4000',
       ALLOWED_ORIGINS: '*',
     });
-    expect(problems).toContain('PUBLIC_API_URL must be set to the https URL of this API');
     expect(problems).toContain('ALLOWED_ORIGINS must not contain a wildcard');
   });
 

@@ -1,5 +1,7 @@
+import { Transform } from 'class-transformer';
+import { normalizeReceptionMobile, normalizeReceptionLandline } from './reception-contact';
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsInt, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsOptional, IsString, Matches, Max, Min, ValidateIf } from 'class-validator';
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const CLEANING_BUFFER_CHOICES = [15, 30, 45, 60] as const;
@@ -11,6 +13,20 @@ export const CLEANING_BUFFER_CHOICES = [15, 30, 45, 60] as const;
  * M11 adds the desk and house settings (buffer, check-in window, night desk…).
  */
 export class UpdateOwnerSettingsDto {
+  @ApiPropertyOptional()
+  @ValidateIf((_dto, value) => value !== undefined)
+  @Transform(({ value }) => normalizeReceptionMobile(value))
+  @IsString()
+  @Matches(/^[6-9]\d{9}$/)
+  receptionMobile?: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @Transform(({ value }) => normalizeReceptionLandline(value))
+  @IsString()
+  @Matches(/^\+?\d{6,15}$/)
+  receptionLandline?: string | null;
+
   @ApiPropertyOptional({ description: 'Default check-in time, HH:MM (24h)' })
   @IsOptional()
   @IsString()

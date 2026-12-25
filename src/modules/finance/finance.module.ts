@@ -1,7 +1,8 @@
-import { Global, Module } from '@nestjs/common';
+import { Global, Module, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { LedgerService } from './ledger.service';
 import { PAYMENT_GATEWAY, PaymentGateway } from './gateway/payment-gateway.interface';
+import { DisabledPaymentGateway } from './gateway/disabled-payment-gateway';
 import { SandboxPaymentGateway } from './gateway/sandbox-payment-gateway';
 import { sandboxSecret } from './gateway/sandbox-policy';
 
@@ -23,14 +24,12 @@ import { sandboxSecret } from './gateway/sandbox-policy';
       provide: PAYMENT_GATEWAY,
       inject: [ConfigService],
       useFactory: (config: ConfigService): PaymentGateway => {
-        const isProduction = config.get<string>('NODE_ENV') === 'production';
-        const configured = config.get<string>('PAYMENT_PROVIDER');
-        // Fail closed: production never falls back to the sandbox, which
-        // confirms bookings without taking any money.
-        if (isProduction && (!configured || configured === 'sandbox')) {
-          throw new Error('PAYMENT_PROVIDER must be a real gateway in production (sandbox is not allowed)');
+        const production = config.get<string>('NODE_ENV') === 'production';
+        const provider = config.get<string>('PAYMENT_PROVIDER') ?? (production ? 'disabled' : 'sandbox');
+        if (provider === 'disabled' || (production && provider === 'sandbox')) {
+          new Logger('FinanceModule').warn('Checkout disabled: a production payment provider is not configured');
+          return new DisabledPaymentGateway();
         }
-        const provider = configured ?? 'sandbox';
         switch (provider) {
           case 'sandbox': {
             // M5: only in development/test, or with ALLOW_SANDBOX_PAYMENTS=true

@@ -1,7 +1,6 @@
 import { Controller, Get, Param, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { PropertyRole } from '@prisma/client';
-import { PropertyRoles } from '../auth/decorators/property-roles.decorator';
+import { PropertyPermission } from '../auth/property-permissions';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PropertyRoleGuard } from '../auth/guards/property-role.guard';
 import { BookingsService } from './bookings.service';
@@ -24,7 +23,7 @@ export class OwnerBookingsController {
   constructor(private readonly bookings: BookingsService) {}
 
   @ApiOperation({ summary: 'Owner analytics (revenue/mix) over a look-back window' })
-  @PropertyRoles(PropertyRole.OWNER)
+  @PropertyPermission('view_analytics')
   @Get(':propertyId/analytics')
   analytics(
     @Param('propertyId', ParseUUIDPipe) propertyId: string,

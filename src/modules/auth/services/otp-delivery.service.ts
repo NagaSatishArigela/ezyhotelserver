@@ -20,12 +20,16 @@ export class OtpDeliveryService {
         throw new InternalServerErrorException('SMS gateway is not configured');
       }
 
-      // No SMS gateway configured. Only local development and tests see the
-      // full code (so QA can verify without a phone); any other environment
-      // (staging, preview) gets a masked code so real OTPs never land in logs.
-      const env = this.config.get<string>('NODE_ENV');
-      const shown = env === 'development' || env === 'test' ? otp : `******${otp.slice(-2)}`;
-      this.logger.warn(`[DEV] OTP for ${this.maskPhone(phone)}: ${shown}`);
+      // No SMS gateway configured. Automated tests (NODE_ENV=test) read the
+      // full code from the log; everywhere else the code is masked so real
+      // OTPs never land in logs. Production throws before reaching here.
+      if (this.config.get<string>('NODE_ENV') === 'test') {
+        this.logger.warn(`[DEV] OTP for ${this.maskPhone(phone)}: ${otp}`);
+      } else {
+        this.logger.warn(
+          `Development OTP fallback for ${this.maskPhone(phone)}: ${this.maskOtp(otp)}`,
+        );
+      }
       return;
     }
 
@@ -52,5 +56,12 @@ export class OtpDeliveryService {
       return '*'.repeat(phone.length);
     }
     return `${phone.slice(0, 2)}******${phone.slice(-2)}`;
+  }
+
+  private maskOtp(otp: string): string {
+    if (otp.length <= 2) {
+      return '*'.repeat(otp.length);
+    }
+    return `******${otp.slice(-2)}`;
   }
 }

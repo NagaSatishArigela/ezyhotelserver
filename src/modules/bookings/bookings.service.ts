@@ -1,3 +1,4 @@
+import { PropertyAccessService } from '../auth/property-access.service';
 import {
   BadRequestException,
   ConflictException,
@@ -13,7 +14,6 @@ import {
   GlobalRole,
   Prisma,
   Property,
-  PropertyRole,
   PropertyStatus,
   RoomType,
 } from '@prisma/client';
@@ -119,6 +119,7 @@ export type PublicQuoteView = PublicQuote & { minHours: number; maxHours: number
 @Injectable()
 export class BookingsService {
   constructor(
+    private readonly access: PropertyAccessService,
     private readonly repo: BookingsRepository,
     private readonly events: TypedEventEmitter,
     private readonly pricing: PricingService,
@@ -336,8 +337,11 @@ export class BookingsService {
 
     const isAdmin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
     const isGuest = booking.guestId != null && booking.guestId === user.id;
-    if (!isAdmin && !isGuest && booking.ownerId !== user.id) {
-      throw new NotFoundException('Booking not found');
+    if (!isAdmin && !isGuest) {
+      // 404, not 403, so a booking id reveals nothing to outsiders.
+      await this.access.authorize(user, booking.propertyId, 'view_bookings').catch(() => {
+        throw new NotFoundException('Booking not found');
+      });
     }
     return booking;
   }
@@ -722,22 +726,15 @@ export class BookingsService {
     const booking = await this.repo.findById(bookingId);
     if (!booking) throw new NotFoundException('Booking not found');
     const isAdmin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
-    if (isAdmin || (await this.isPropertyStaff(user.id, booking))) return booking;
+    if (isAdmin) return booking;
     if (booking.guestId != null && booking.guestId === user.id) throw new ForbiddenException(guestMessage);
-    throw new NotFoundException('Booking not found');
-  }
-
-  private async isPropertyStaff(userId: string, booking: Booking): Promise<boolean> {
-    if (booking.ownerId === userId) return true;
-    const role = await this.prisma.userPropertyRole.findFirst({
-      where: {
-        userId,
-        propertyId: booking.propertyId,
-        role: { in: [PropertyRole.OWNER, PropertyRole.MANAGER, PropertyRole.STAFF] },
-      },
-      select: { id: true },
-    });
-    return role != null;
+    // Hotel permission model (develop): any role with check_in_out on this property.
+    try {
+      await this.access.authorize(user, booking.propertyId, 'check_in_out');
+    } catch {
+      throw new NotFoundException('Booking not found');
+    }
+    return booking;
   }
 
   private async getOwnedByGuest(bookingId: string, guestId: string): Promise<Booking> {

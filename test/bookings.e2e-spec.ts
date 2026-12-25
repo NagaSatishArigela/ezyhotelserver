@@ -19,6 +19,7 @@ import { BookingsService } from '../src/modules/bookings/bookings.service';
 import { PrismaService } from '../src/modules/database/prisma.service';
 import { createTestApp } from './utils/test-app';
 import { resetDatabase } from './utils/reset-database';
+import { e2eSessionId } from './utils/e2e-session';
 
 /**
  * E2E coverage for the M3 booking lifecycle, exercised over real HTTP
@@ -73,20 +74,21 @@ describe('Bookings (e2e)', () => {
     return prisma.user.create({
       data: {
         phone: String(phoneCounter),
-        email: `user${phoneCounter}@quicknest.test`,
+        email: `user${phoneCounter}@ezyhotels.test`,
         passwordHash: 'not-used-in-e2e',
         globalRole: GlobalRole.USER,
         status: UserStatus.active,
         isPhoneVerified: true,
         isEmailVerified: true,
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
   }
 
   async function tokenFor(user: User): Promise<string> {
+    const sessionId = await e2eSessionId(prisma, user.id);
     return jwt.signAsync(
-      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId: 'e2e-session' },
+      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId },
       {
         secret: config.getOrThrow<string>('JWT_ACCESS_SECRET'),
         expiresIn: 15 * 60,
@@ -96,7 +98,8 @@ describe('Bookings (e2e)', () => {
   }
 
   async function seedProperty(owner: User, overrides: Partial<Property> = {}): Promise<Property> {
-    return prisma.property.create({
+    // Approval gives the owner an OWNER membership; desk actions check it.
+    const property = await prisma.property.create({
       data: {
         name: 'PayPerHour Test Hotel',
         ownerId: owner.id,
@@ -105,9 +108,11 @@ describe('Bookings (e2e)', () => {
         minBookingHours: 3,
         nightDesk: true,
         amenities: [],
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
+    await prisma.userPropertyRole.create({ data: { userId: owner.id, propertyId: property.id, role: PropertyRole.OWNER } });
+    return property;
   }
 
   async function seedRoomType(propertyId: string, overrides: Partial<RoomType> = {}): Promise<RoomType> {
@@ -119,7 +124,7 @@ describe('Bookings (e2e)', () => {
         hourlyRatePaise: 100000,
         fulldayRatePaise: 600000,
         maxOccupancy: 2,
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
   }
@@ -130,7 +135,7 @@ describe('Bookings (e2e)', () => {
       checkInAt: nextHalfHour(5).toISOString(),
       durationHours: 3,
       guestCount: 2,
-      ...overrides,
+      ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
     };
   }
 
@@ -528,11 +533,7 @@ describe('Bookings (e2e)', () => {
       const guestToken = await tokenFor(guest);
       const ownerToken = await tokenFor(owner);
       const property = await seedProperty(owner);
-      const roomType = await seedRoomType(property.id);
-
-      await prisma.userPropertyRole.create({
-        data: { userId: owner.id, propertyId: property.id, role: PropertyRole.OWNER },
-      });
+      const roomType = await seedRoomType(property.id); // seedProperty adds the OWNER membership
 
       const createRes = await request(app.getHttpServer())
         .post('/bookings')

@@ -234,9 +234,17 @@ describe('M11 team invites and manager access (e2e)', () => {
       ['MANAGER', () => manager],
       ['STAFF', () => staff],
     ])('%s can use the desk, bookings, availability and out-of-order', async (_label, who) => {
-      for (const c of deskAllowed) {
+      // develop's permission defaults: STAFF has no manage_reviews or manage_disputes.
+      const staffDenied = ['reviews', 'disputes'];
+      const calls = _label === 'STAFF' ? deskAllowed.filter((c) => !staffDenied.includes(c.name)) : deskAllowed;
+      for (const c of calls) {
         const res = await call(c, who());
         expect({ name: c.name, status: res.status }).toEqual({ name: c.name, status: res.status < 300 ? res.status : 'allowed' });
+      }
+      if (_label === 'STAFF') {
+        for (const c of deskAllowed.filter((d) => staffDenied.includes(d.name))) {
+          expect({ name: c.name, status: (await call(c, who())).status }).toEqual({ name: c.name, status: 403 });
+        }
       }
     });
 

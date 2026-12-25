@@ -1,278 +1,119 @@
-import {
-  BadRequestException,
-  ConflictException,
-  ForbiddenException,
-  Injectable,
-  Logger,
-  NotFoundException,
-  OnModuleInit,
-  PayloadTooLargeException,
-  UnsupportedMediaTypeException,
-} from '@nestjs/common';
+import { EncryptionService } from '../../common/crypto/encryption.service';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PropertyRole } from '@prisma/client';
-import { randomUUID } from 'crypto';
-import { promises as fs } from 'fs';
+import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { mkdir, readFile, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
-import { Readable } from 'stream';
-import { PrismaService } from '../database/prisma.service';
-import { GlobalRole } from '../auth/entities/user.entity';
-import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
-import { UsersRepository } from '../auth/repositories/user.repository';
-import { RedisService } from '../redis/redis.service';
-import { PresignUploadDto } from './dto/presign-upload.dto';
-import {
-  UPLOAD_RULES,
-  UPLOAD_TOKEN_TTL_MS,
-  buildUploadKey,
-  contentMatchesType,
-  extensionFor,
-  isValidDocumentFileName,
-  normaliseContentType,
-  resolveStoragePath,
-  signUploadToken,
-  uploadTokenId,
-  verifyUploadToken,
-} from './upload-security';
+import { PresignUploadDto } from './presign-upload.dto';
 
-export interface PresignResult {
-  uploadUrl: string;
-  url: string;
+interface UploadGrant {
   key: string;
+  contentType: string;
+  size: number;
+  expiresAt: number;
 }
 
-const DOCUMENT_CONTENT_TYPES: Record<string, string> = {
-  pdf: 'application/pdf',
-  jpg: 'image/jpeg',
-  png: 'image/png',
+const EXTENSIONS: Record<string, string> = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/pdf': 'pdf',
 };
 
-/**
- * Local-disk upload pipeline (dev and single-box deployments). The portal asks
- * for a short-lived signed upload link, PUTs the raw file to it, and stores the
- * returned `url` in the onboarding draft. Photos are public; documents (KYC)
- * are only readable through the authenticated documents route.
- *
- * Swapping to S3/R2 later means presign() returns a real presigned URL and the
- * PUT/document routes go away; the portal contract stays the same.
- */
 @Injectable()
-export class UploadsService implements OnModuleInit {
-  private readonly logger = new Logger(UploadsService.name);
-  private secret = '';
-  private baseUrl = '';
-  readonly rootDir = join(process.cwd(), 'uploads');
+export class UploadsService {
+  constructor(private readonly config: ConfigService, private readonly encryption: EncryptionService) {}
 
-  constructor(
-    private readonly config: ConfigService,
-    private readonly users: UsersRepository,
-    private readonly prisma: PrismaService,
-    private readonly redis: RedisService,
-  ) {}
-
-  onModuleInit(): void {
-    const isProduction = this.config.get<string>('NODE_ENV') === 'production';
-    const dedicated = this.config.get<string>('UPLOAD_SIGNING_SECRET');
-    if (dedicated) {
-      this.secret = dedicated;
-    } else if (isProduction) {
-      throw new Error('UPLOAD_SIGNING_SECRET must be set in production');
-    } else {
-      // Dev/test convenience only. Prefixed so an upload token can never be
-      // confused with a JWT signed by the same secret.
-      this.secret = `upload-dev:${this.config.getOrThrow<string>('JWT_ACCESS_SECRET')}`;
+  presign(dto: PresignUploadDto) {
+    if (!EXTENSIONS[dto.contentType] || (dto.kind === 'photo' && dto.contentType === 'application/pdf')) {
+      throw new BadRequestException('Unsupported file type for this upload');
     }
-    const port = this.config.get<string | number>('PORT') ?? 4000;
-    const base = this.config.get<string>('PUBLIC_API_URL') ?? `http://localhost:${port}`;
-    this.baseUrl = base.replace(/\/+$/, '');
+    const key = `${dto.propertyId}/${dto.kind}/${randomUUID()}.${EXTENSIONS[dto.contentType]}`;
+    const grant: UploadGrant = { key, contentType: dto.contentType, size: dto.size, expiresAt: Date.now() + 10 * 60_000 };
+    const payload = Buffer.from(JSON.stringify(grant)).toString('base64url');
+    const token = `${payload}.${this.sign(payload).toString('base64url')}`;
+    const base = (this.config.get<string>('UPLOAD_PUBLIC_BASE_URL') ?? `http://localhost:${this.config.get<number>('PORT', 4000)}`).replace(/\/$/, '');
+    return { key, url: `${base}/uploads/${key}`, uploadUrl: `${base}/uploads/put/${token}` };
   }
 
-  async presign(user: JwtPayload, dto: PresignUploadDto): Promise<PresignResult> {
-    const propertyId = dto.propertyId.toLowerCase();
-    await this.assertCanUpload(user, propertyId);
-
-    const rules = UPLOAD_RULES[dto.kind];
-    const contentType = normaliseContentType(dto.contentType);
-    if (!extensionFor(dto.kind, contentType)) {
-      throw new BadRequestException(
-        dto.kind === 'photo'
-          ? 'Photos must be JPG, PNG or WEBP.'
-          : 'Documents must be PDF, JPG or PNG.',
-      );
+  verify(token: string): UploadGrant {
+    if (token.length > 2000) throw new UnauthorizedException('Invalid upload grant');
+    const [payload, signature, extra] = token.split('.');
+    if (!payload || !signature || extra) throw new UnauthorizedException('Invalid upload grant');
+    const received = Buffer.from(signature, 'base64url');
+    const expected = this.sign(payload);
+    if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+      throw new UnauthorizedException('Invalid upload grant');
     }
-    if (dto.size > rules.maxBytes) {
-      throw new BadRequestException(
-        `File too large. Max ${rules.maxBytes / (1024 * 1024)} MB.`,
-      );
+    let grant: UploadGrant;
+    try { grant = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as UploadGrant; }
+    catch { throw new UnauthorizedException('Invalid upload grant'); }
+    if (!Number.isFinite(grant.expiresAt) || grant.expiresAt < Date.now()) throw new UnauthorizedException('Upload grant expired');
+    if (!/^[a-f0-9-]{36}\/(photo|document)\/[a-f0-9-]{36}\.(jpg|png|webp|pdf)$/.test(grant.key)
+      || !EXTENSIONS[grant.contentType] || !Number.isInteger(grant.size) || grant.size < 1 || grant.size > 10485760) {
+      throw new UnauthorizedException('Invalid upload grant');
     }
-
-    const key = buildUploadKey(dto.kind, propertyId, randomUUID(), contentType);
-    const token = signUploadToken(
-      { key, contentType, maxSize: dto.size, exp: Date.now() + UPLOAD_TOKEN_TTL_MS },
-      this.secret,
-    );
-
-    this.logger.log({
-      event: 'uploads.presigned',
-      userId: user.id,
-      propertyId,
-      kind: dto.kind,
-      key,
-      size: dto.size,
-    });
-
-    return {
-      uploadUrl: `${this.baseUrl}/uploads/put/${token}`,
-      url: `${this.baseUrl}/uploads/${key}`,
-      key,
-    };
+    return grant;
   }
 
-  /**
-   * Receive the raw file for a signed upload link. `request` is the incoming
-   * HTTP stream; nothing else has read it (Nest's body parsers only handle
-   * JSON and form bodies).
-   */
-  async receive(
-    token: string,
-    contentTypeHeader: string | undefined,
-    contentLengthHeader: string | undefined,
-    request: Readable,
-  ): Promise<{ key: string; url: string; size: number }> {
-    const verified = verifyUploadToken(token, this.secret);
-    if (!verified.ok) {
-      this.logger.warn({ event: 'uploads.put_rejected', reason: verified.reason });
-      throw new ForbiddenException(
-        verified.reason === 'expired'
-          ? 'This upload link has expired. Please try again.'
-          : 'Invalid upload link.',
-      );
+  async store(token: string, contentType: string | undefined, body: AsyncIterable<Uint8Array>) {
+    const grant = this.verify(token);
+    if (contentType?.split(';')[0].trim().toLowerCase() !== grant.contentType) throw new BadRequestException('File content type does not match the upload grant');
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of body) {
+      const buffer = Buffer.from(chunk);
+      size += buffer.length;
+      if (size > grant.size) throw new BadRequestException('File exceeds the declared upload size');
+      chunks.push(buffer);
     }
-    const { key, contentType, maxSize } = verified.payload;
-
-    if (normaliseContentType(contentTypeHeader) !== contentType) {
-      throw new UnsupportedMediaTypeException('Content-Type does not match the upload link.');
-    }
-    const declaredLength = contentLengthHeader ? Number(contentLengthHeader) : NaN;
-    if (Number.isFinite(declaredLength) && declaredLength > maxSize) {
-      throw new PayloadTooLargeException('File is larger than allowed for this upload link.');
-    }
-
-    // Single use: claim the link before reading the body.
-    const ttlSeconds = Math.max(
-      60,
-      Math.ceil((verified.payload.exp - Date.now()) / 1000) + 60,
-    );
-    const claimed = await this.redis.client.set(
-      `uploads:used:${uploadTokenId(token)}`,
-      '1',
-      'EX',
-      ttlSeconds,
-      'NX',
-    );
-    if (claimed !== 'OK') {
-      throw new ConflictException('This upload link was already used. Please try again.');
-    }
-
-    const body = await this.readBody(request, maxSize);
-    if (body.length === 0) {
-      throw new BadRequestException('The file is empty.');
-    }
-    if (!contentMatchesType(body, contentType)) {
-      this.logger.warn({ event: 'uploads.put_rejected', reason: 'content_mismatch', key });
-      throw new UnsupportedMediaTypeException('The file content does not match its type.');
-    }
-
-    const path = resolveStoragePath(this.rootDir, key);
-    await fs.mkdir(dirname(path), { recursive: true });
-    try {
-      await fs.writeFile(path, body, { flag: 'wx', mode: 0o640 });
-    } catch (error) {
-      if ((error as { code?: string }).code === 'EEXIST') {
-        throw new ConflictException('This upload link was already used.');
-      }
+    const file = Buffer.concat(chunks);
+    if (size !== grant.size || !this.matchesFileType(file, grant.contentType)) throw new BadRequestException('File size or contents do not match the upload grant');
+    const isDocument = grant.key.split('/')[1] === 'document';
+    const path = join(this.storageRoot(), isDocument ? 'private-uploads' : 'uploads', grant.key + (isDocument ? '.enc' : ''));
+    const contents = isDocument ? this.encryption.encrypt(file.toString('base64')) : file;
+    await mkdir(dirname(path), { recursive: true });
+    try { await writeFile(path, contents, { flag: 'wx', mode: 0o600 }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new ConflictException('This upload grant has already been used');
       throw error;
     }
-
-    this.logger.log({ event: 'uploads.stored', key, size: body.length });
-    return { key, url: `${this.baseUrl}/uploads/${key}`, size: body.length };
+    return { key: grant.key };
   }
 
-  /** Storage key (relative to rootDir) + content type of a stored document, or 404. */
-  async documentFile(
-    propertyId: string,
-    file: string,
-  ): Promise<{ key: string; contentType: string }> {
-    if (!isValidDocumentFileName(file)) {
+  async document(propertyId: string, fileName: string): Promise<{ file: Buffer; contentType: string }> {
+    if (!/^[a-f0-9-]{36}$/i.test(propertyId) || !/^[a-f0-9-]{36}\.(jpg|png|webp|pdf)$/i.test(fileName)) {
       throw new NotFoundException('Document not found');
     }
-    const key = `documents/${propertyId.toLowerCase()}/${file}`;
-    let path: string;
+    const key = `${propertyId}/document/${fileName}`;
+    let file: Buffer;
     try {
-      path = resolveStoragePath(this.rootDir, key);
-    } catch {
-      throw new NotFoundException('Document not found');
+      const encrypted = await readFile(join(this.storageRoot(), 'private-uploads', `${key}.enc`), 'utf8');
+      file = Buffer.from(this.encryption.decrypt(encrypted), 'base64');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // Previously uploaded documents remain available through the same protected URL.
+      try { file = await readFile(join(this.storageRoot(), 'uploads', key)); }
+      catch (legacyError) {
+        if ((legacyError as NodeJS.ErrnoException).code === 'ENOENT') throw new NotFoundException('Document not found');
+        throw legacyError;
+      }
     }
-    try {
-      const stat = await fs.stat(path);
-      if (!stat.isFile()) throw new Error('not a file');
-    } catch {
-      throw new NotFoundException('Document not found');
-    }
-    const ext = file.slice(file.lastIndexOf('.') + 1);
-    return { key, contentType: DOCUMENT_CONTENT_TYPES[ext] };
+    const extension = fileName.split('.').pop()?.toLowerCase();
+    const contentType = Object.entries(EXTENSIONS).find(([, value]) => value === extension)?.[0];
+    if (!contentType) throw new NotFoundException('Document not found');
+    return { file, contentType };
   }
 
-  private async assertCanUpload(user: JwtPayload, propertyId: string): Promise<void> {
-    if (
-      user.globalRole === GlobalRole.ADMIN ||
-      user.globalRole === GlobalRole.SUPER_ADMIN
-    ) {
-      const exists = await this.prisma.property.findUnique({
-        where: { id: propertyId },
-        select: { id: true },
-      });
-      if (!exists) throw new NotFoundException('Property not found');
-      return;
-    }
-    // hasPropertyRole also accepts the property's ownerId (covers drafts,
-    // which have no UserPropertyRole row yet).
-    const allowed = await this.users.hasPropertyRole(user.id, propertyId, [PropertyRole.OWNER]);
-    if (!allowed) {
-      this.logger.warn({ event: 'uploads.presign_denied', userId: user.id, propertyId });
-      throw new ForbiddenException('Insufficient property role');
-    }
+  private storageRoot(): string {
+    return this.config.get<string>('UPLOAD_STORAGE_ROOT') ?? process.cwd();
   }
 
-  private readBody(request: Readable, maxBytes: number): Promise<Buffer> {
-    return new Promise<Buffer>((resolvePromise, rejectPromise) => {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      let settled = false;
-      const fail = (error: Error) => {
-        if (settled) return;
-        settled = true;
-        request.removeListener('data', onData);
-        request.resume(); // drain the rest so the socket can be reused/closed
-        rejectPromise(error);
-      };
-      const onData = (chunk: Buffer) => {
-        if (settled) return;
-        total += chunk.length;
-        if (total > maxBytes) {
-          fail(new PayloadTooLargeException('File is larger than allowed for this upload link.'));
-          return;
-        }
-        chunks.push(chunk);
-      };
-      request.on('data', onData);
-      request.on('end', () => {
-        if (settled) return;
-        settled = true;
-        resolvePromise(Buffer.concat(chunks));
-      });
-      request.on('error', (error: Error) => fail(error));
-      request.on('aborted', () => fail(new BadRequestException('Upload was interrupted.')));
-    });
+  private sign(payload: string) {
+    return createHmac('sha256', this.config.getOrThrow<string>('JWT_ACCESS_SECRET')).update(`upload:${payload}`).digest();
+  }
+
+  private matchesFileType(file: Buffer, contentType: string): boolean {
+    if (contentType === 'image/jpeg') return file.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]));
+    if (contentType === 'image/png') return file.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    if (contentType === 'image/webp') return file.subarray(0, 4).toString() === 'RIFF' && file.subarray(8, 12).toString() === 'WEBP';
+    return contentType === 'application/pdf' && file.subarray(0, 5).toString() === '%PDF-';
   }
 }

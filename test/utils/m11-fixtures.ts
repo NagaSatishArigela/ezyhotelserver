@@ -21,6 +21,7 @@ import { randomBytes } from 'crypto';
 import request from 'supertest';
 import { istDayBounds } from '../../src/common/time/ist';
 import { PrismaService } from '../../src/modules/database/prisma.service';
+import { e2eSessionId } from './e2e-session';
 
 /**
  * Shared seeding + HTTP helpers for the M11 e2e suites (test/m11-*.e2e-spec.ts).
@@ -113,14 +114,15 @@ export class M11Fixtures {
         status: UserStatus.active,
         isPhoneVerified: true,
         isEmailVerified: true,
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
   }
 
   async tokenFor(user: Pick<User, 'id' | 'phone' | 'globalRole'>): Promise<string> {
+    const sessionId = await e2eSessionId(this.prisma, user.id);
     return this.jwt.signAsync(
-      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId: 'e2e-session' },
+      { id: user.id, phone: user.phone, globalRole: user.globalRole, sessionId },
       { secret: this.config.getOrThrow<string>('JWT_ACCESS_SECRET'), expiresIn: 15 * 60, algorithm: 'HS256' },
     );
   }
@@ -136,7 +138,7 @@ export class M11Fixtures {
         minBookingHours: 3,
         nightDesk: true,
         amenities: [],
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
     await this.prisma.userPropertyRole.create({
@@ -159,7 +161,7 @@ export class M11Fixtures {
         hourlyRatePaise: 20_000,
         fulldayRatePaise: 100_000,
         maxOccupancy: 2,
-        ...overrides,
+        ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not
       },
     });
   }
@@ -196,7 +198,7 @@ export class M11Fixtures {
         gstRatePct: 5,
         platformFeePaise: Math.round(base * 0.15),
         totalAmountPaise: base + gst,
-        ...rest,
+        ...(rest as object), // JSON columns: Partial<Model> allows null, create input does not
         baseAmountPaise: base,
         gstAmountPaise: gst,
         checkInAt,

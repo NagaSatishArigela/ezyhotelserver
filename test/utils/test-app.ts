@@ -2,7 +2,6 @@ import { ValidationPipe, INestApplication } from '@nestjs/common';
 import { Test, TestingModuleBuilder } from '@nestjs/testing';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from '../../src/app.module';
-import { servePublicPhotos } from '../../src/common/http/public-photos';
 import { HttpExceptionFilter } from '../../src/common/filters/http-exception.filter';
 import { RequestLoggingInterceptor } from '../../src/common/interceptors/request-logging.interceptor';
 
@@ -33,7 +32,6 @@ export async function createTestApp(
 
   const moduleRef = await builder.compile();
   const app = moduleRef.createNestApplication<NestExpressApplication>();
-  servePublicPhotos(app);
 
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new RequestLoggingInterceptor());

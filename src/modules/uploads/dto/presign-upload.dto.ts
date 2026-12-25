@@ -1,29 +1,39 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsIn, IsInt, IsString, IsUUID, MaxLength, Min, MinLength } from 'class-validator';
-import { UPLOAD_KINDS, UploadKind } from '../upload-security';
+import { Type } from 'class-transformer';
+import { IsIn, IsInt, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+
+export const UPLOAD_CONTENT_TYPES = [
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+
+export type UploadContentType = (typeof UPLOAD_CONTENT_TYPES)[number];
+export type UploadKind = 'photo' | 'document';
 
 export class PresignUploadDto {
-  @ApiProperty({ format: 'uuid', description: 'Property (or onboarding draft) the file belongs to' })
+  @ApiProperty({ enum: ['photo', 'document'] })
+  @IsIn(['photo', 'document'])
+  kind: UploadKind;
+
+  @ApiProperty({ format: 'uuid' })
   @IsUUID()
   propertyId: string;
 
-  @ApiProperty({ enum: UPLOAD_KINDS })
-  @IsIn(UPLOAD_KINDS as unknown as string[])
-  kind: UploadKind;
-
-  @ApiProperty({ example: 'front.jpg', description: 'Shown for reference only; never used for the storage path' })
+  @ApiProperty({ maxLength: 255 })
   @IsString()
-  @MinLength(1)
   @MaxLength(255)
   fileName: string;
 
-  @ApiProperty({ example: 'image/jpeg' })
-  @IsString()
-  @MaxLength(100)
-  contentType: string;
+  @ApiProperty({ enum: UPLOAD_CONTENT_TYPES })
+  @IsIn(UPLOAD_CONTENT_TYPES)
+  contentType: UploadContentType;
 
-  @ApiProperty({ example: 204800, description: 'File size in bytes' })
+  @ApiProperty({ minimum: 1, maximum: 10485760 })
+  @Type(() => Number)
   @IsInt()
   @Min(1)
+  @Max(10 * 1024 * 1024)
   size: number;
 }

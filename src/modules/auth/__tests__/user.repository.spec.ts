@@ -56,6 +56,7 @@ describe(UsersRepository.name, () => {
 
   it('treats STAFF like MANAGER in property-role checks', async () => {
     roleFindFirst.mockResolvedValue({ id: 'role-1' });
+    propertyFindFirst.mockResolvedValue({ id: 'property-1' });
 
     await expect(
       repository.hasPropertyRole('user-1', 'property-1', [PropertyRole.OWNER, PropertyRole.MANAGER]),

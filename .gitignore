@@ -6,9 +6,13 @@ node_modules
 dist
 coverage
 
-# Locally-stored uploads (dev disk storage; prod uses object storage).
-# Anchored to the repo root so it does NOT also ignore src/modules/uploads/.
+# Locally-stored uploads (dev disk storage; prod uses object storage)
 /uploads/
+/private-uploads/
+
+# Keep the S3-backed upload module in source control.
+!src/modules/uploads/
+!src/modules/uploads/**
 
 # Runtime logs
 *.log

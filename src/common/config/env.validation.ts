@@ -35,11 +35,11 @@ function checkSecret(env: Env, key: string, problems: string[]): string {
 export function productionConfigProblems(env: Env): string[] {
   const problems: string[] = [];
 
-  // Payments must never fall back to the sandbox (it confirms bookings with no money).
+  // Payments must never use the sandbox (it confirms bookings with no money).
+  // With no real provider configured, checkout is disabled instead (develop's
+  // DisabledPaymentGateway), so an unset PAYMENT_PROVIDER is allowed.
   const provider = str(env, 'PAYMENT_PROVIDER').toLowerCase();
-  if (!provider) {
-    problems.push('PAYMENT_PROVIDER must be set (sandbox is not allowed in production)');
-  } else if (provider === 'sandbox') {
+  if (provider === 'sandbox') {
     problems.push('PAYMENT_PROVIDER=sandbox is not allowed in production');
   }
 
@@ -57,21 +57,11 @@ export function productionConfigProblems(env: Env): string[] {
     problems.push('OTP_PEPPER, VERIFICATION_TOKEN_PEPPER and HMAC_LOOKUP_PEPPER must all be different');
   }
 
-  const uploadSecret = checkSecret(env, 'UPLOAD_SIGNING_SECRET', problems);
-  if (uploadSecret && (uploadSecret === jwtAccess || uploadSecret === jwtRefresh)) {
-    problems.push('UPLOAD_SIGNING_SECRET must not reuse a JWT secret');
-  }
-
   const encryptionKey = str(env, 'ENCRYPTION_KEY');
   if (!/^[0-9a-fA-F]{64}$/.test(encryptionKey)) {
     problems.push('ENCRYPTION_KEY must be 64 hex characters (32 bytes)');
   } else if (/^0+$/.test(encryptionKey)) {
     problems.push('ENCRYPTION_KEY must not be all zeros');
-  }
-
-  const publicApiUrl = str(env, 'PUBLIC_API_URL');
-  if (!/^https:\/\/[^\s/]+/i.test(publicApiUrl)) {
-    problems.push('PUBLIC_API_URL must be set to the https URL of this API');
   }
 
   const origins = str(env, 'ALLOWED_ORIGINS')

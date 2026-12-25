@@ -176,15 +176,20 @@ describe(BookingsService.name, () => {
 
   let service: BookingsService;
 
+  const access = { authorize: jest.fn() };
   beforeEach(() => {
+    access.authorize.mockReset().mockResolvedValue(undefined);
     jest.clearAllMocks();
     prisma.platformSettings.upsert.mockResolvedValue(settings);
     prisma.booking.findMany.mockResolvedValue([]);
-    prisma.userPropertyRole.findFirst.mockImplementation(({ where }: { where: { userId: string } }) =>
-      Promise.resolve(where.userId === MANAGER_DESK.id ? { id: 'role-1' } : null),
-    );
+    // Hotel permission model: only the property's owner and manager hold
+    // check_in_out / view_bookings here; guests and strangers do not.
+    access.authorize.mockImplementation(async (u: { id: string }) => {
+      if (u.id !== OWNER_DESK.id && u.id !== MANAGER_DESK.id) throw new ForbiddenException('Insufficient hotel permission');
+    });
     const pricing = new PricingService(prisma as never);
     service = new BookingsService(
+      access as never,
       repo as unknown as BookingsRepository,
       events as never,
       pricing,
@@ -569,7 +574,8 @@ describe(BookingsService.name, () => {
       ).rejects.toThrow(NotFoundException);
     });
 
-    it('throws NotFoundException for users who are neither the guest, the owner, nor an admin', async () => {
+    it('answers 404 (not 403) to callers without guest or hotel permissions', async () => {
+      access.authorize.mockRejectedValueOnce(new ForbiddenException());
       repo.findById.mockResolvedValue(buildBooking());
       await expect(
         service.getBooking('booking-1', { id: 'stranger', globalRole: GlobalRole.USER }),

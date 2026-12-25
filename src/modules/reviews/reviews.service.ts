@@ -1,3 +1,5 @@
+import { PropertyAccessService } from '../auth/property-access.service';
+import { GlobalRole } from '@prisma/client';
 import {
   ConflictException,
   ForbiddenException,
@@ -7,7 +9,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, PropertyRole, Review, ReviewAuditLog, ReviewStatus } from '@prisma/client';
+import { Prisma, Review, ReviewAuditLog, ReviewStatus } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
@@ -100,6 +102,7 @@ export interface ReviewListResult {
 @Injectable()
 export class ReviewsService {
   constructor(
+    private readonly access: PropertyAccessService,
     private readonly repo: ReviewsRepository,
     private readonly bookingsRepo: BookingsRepository,
     private readonly notifications: NotificationsRepository,
@@ -360,10 +363,10 @@ export class ReviewsService {
 
   // ─── Owner: Reply ─────────────────────────────────────────────────────────
 
-  async ownerReply(reviewId: string, ownerId: string, reply: string): Promise<Review> {
+  async ownerReply(reviewId: string, ownerId: string, reply: string, globalRole: GlobalRole = GlobalRole.USER): Promise<Review> {
     const review = await this.findOrThrow(reviewId);
 
-    await this.assertCanRespond(review, ownerId);
+    await this.access.authorize({ id: ownerId, globalRole }, review.propertyId, 'manage_reviews');
     if (review.status !== ReviewStatus.published) throw new ForbiddenException('Review is not published');
     if (review.ownerReply) throw new ConflictException('REPLY_ALREADY_EXISTS');
 
@@ -389,9 +392,9 @@ export class ReviewsService {
 
   // ─── Owner: Flag ──────────────────────────────────────────────────────────
 
-  async ownerFlag(reviewId: string, ownerId: string, reason?: string): Promise<void> {
+  async ownerFlag(reviewId: string, ownerId: string, reason?: string, globalRole: GlobalRole = GlobalRole.USER): Promise<void> {
     const review = await this.findOrThrow(reviewId);
-    await this.assertCanRespond(review, ownerId);
+    await this.access.authorize({ id: ownerId, globalRole }, review.propertyId, 'manage_reviews');
 
     const alreadyFlagged = await this.repo.findOwnerFlagForReview(reviewId, ownerId);
     if (alreadyFlagged) throw new ConflictException('ALREADY_FLAGGED_BY_OWNER');
@@ -613,23 +616,6 @@ export class ReviewsService {
   }
 
   // ─── Helpers ──────────────────────────────────────────────────────────────
-
-  /**
-   * The property's owner, or a MANAGER/STAFF member of that property (M11:
-   * managers reply to reviews), may reply to or flag a review.
-   */
-  private async assertCanRespond(review: Review, userId: string): Promise<void> {
-    if (review.ownerId === userId) return;
-    const role = await this.prisma.userPropertyRole.findFirst({
-      where: {
-        userId,
-        propertyId: review.propertyId,
-        role: { in: [PropertyRole.OWNER, PropertyRole.MANAGER, PropertyRole.STAFF] },
-      },
-      select: { id: true },
-    });
-    if (!role) throw new ForbiddenException('Not your property');
-  }
 
   private async findOrThrow(id: string): Promise<Review> {
     const review = await this.repo.findById(id);

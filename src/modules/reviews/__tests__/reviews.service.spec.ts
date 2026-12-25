@@ -146,10 +146,12 @@ describe(ReviewsService.name, () => {
 
   let service: ReviewsService;
 
+  const access = { authorize: jest.fn() };
   beforeEach(() => {
+    access.authorize.mockReset().mockResolvedValue(undefined);
     jest.clearAllMocks();
     jest.useFakeTimers().setSystemTime(now);
-    service = new ReviewsService(
+    service = new ReviewsService(access as never,
       repo as unknown as ReviewsRepository,
       bookingsRepo as unknown as BookingsRepository,
       notifications as unknown as NotificationsRepository,
@@ -308,7 +310,8 @@ describe(ReviewsService.name, () => {
       await expect(service.ownerReply('review-1', 'owner-1', 'Thanks!')).rejects.toThrow(NotFoundException);
     });
 
-    it('throws ForbiddenException when ownerId does not match', async () => {
+    it('denies callers without hotel review permission', async () => {
+      access.authorize.mockRejectedValueOnce(new ForbiddenException());
       repo.findById.mockResolvedValue(buildReview({ status: ReviewStatus.published, ownerId: 'other-owner' }));
       await expect(service.ownerReply('review-1', 'owner-1', 'Thanks!')).rejects.toThrow(ForbiddenException);
     });
@@ -335,18 +338,15 @@ describe(ReviewsService.name, () => {
       await expect(service.ownerReply('review-1', 'owner-1', 'Thanks!')).rejects.toThrow(ForbiddenException);
     });
 
-    it('lets a manager of the property reply', async () => {
+    it('lets a manager of the property reply (checked with manage_reviews)', async () => {
       repo.findById.mockResolvedValue({ ...published, ownerId: 'owner-1' });
-      prisma.userPropertyRole.findFirst.mockResolvedValue({ id: 'role-1' });
       repo.update.mockResolvedValue({ ...published, ownerReply: 'Thanks!' });
       repo.createAuditEntry.mockResolvedValue({});
 
       await service.ownerReply('review-1', 'manager-1', 'Thanks!');
 
-      expect(prisma.userPropertyRole.findFirst).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: expect.objectContaining({ userId: 'manager-1', propertyId: 'prop-1' }),
-        }),
+      expect(access.authorize).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'manager-1' }), 'prop-1', 'manage_reviews',
       );
       expect(repo.update).toHaveBeenCalledWith('review-1', expect.objectContaining({ ownerReply: 'Thanks!' }));
     });
@@ -369,7 +369,8 @@ describe(ReviewsService.name, () => {
   describe('ownerFlag', () => {
     const published = buildReview({ status: ReviewStatus.published });
 
-    it('throws ForbiddenException when ownerId does not match', async () => {
+    it('denies callers without hotel review permission', async () => {
+      access.authorize.mockRejectedValueOnce(new ForbiddenException());
       repo.findById.mockResolvedValue(buildReview({ ownerId: 'other-owner', status: ReviewStatus.published }));
       await expect(service.ownerFlag('review-1', 'owner-1')).rejects.toThrow(ForbiddenException);
     });

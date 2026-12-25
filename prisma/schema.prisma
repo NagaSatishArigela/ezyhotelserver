@@ -21,6 +21,7 @@ enum GlobalRole {
 
 enum PropertyRole {
   OWNER
+  HOTEL_ADMIN
   MANAGER
   STAFF
 
@@ -89,6 +90,8 @@ model UserPropertyRole {
   id         String       @id @default(uuid()) @db.Uuid
   userId     String       @map("user_id") @db.Uuid
   propertyId String       @map("property_id") @db.Uuid
+  hotelRoleId String? @map("hotel_role_id") @db.Uuid
+  hotelRole HotelRole? @relation(fields: [hotelRoleId], references: [id], onDelete: Restrict)
   role       PropertyRole
   user       User         @relation(fields: [userId], references: [id])
   createdAt  DateTime     @default(now()) @map("created_at")
@@ -147,10 +150,13 @@ enum PropertyStatus {
 enum PropertyType {
   hotel
   resort
+  guest_house
   homestay
   villa
   pg
   farm
+  lodge
+  dormitory
   banquet
   other
 
@@ -228,7 +234,9 @@ model Property {
   revisionNotes Json?          @map("revision_notes")
 
   // --- Step 1: Basic info ---
+  otherAccommodation Json? @map("other_accommodation")
   propertyType    PropertyType?     @map("property_type")
+  propertyDetails Json?             @map("property_details")
   bookingPolicy   BookingPolicy?    @map("booking_policy")
   category        PropertyCategory?
   businessEntity  BusinessEntity?   @map("business_entity")
@@ -236,6 +244,9 @@ model Property {
   ownerFirstName  String?           @map("owner_first_name")
   ownerMiddleName String?           @map("owner_middle_name")
   ownerLastName   String?           @map("owner_last_name")
+
+  receptionMobile String? @map("reception_mobile") @db.VarChar(10)
+  receptionLandline String? @map("reception_landline") @db.VarChar(16)
 
   // --- Step 2: Location ---
   addressLine1 String?  @map("address_line1")
@@ -312,10 +323,11 @@ model RoomType {
   outOfOrderReason String?          @map("out_of_order_reason") @db.VarChar(200)
   // M11: owner paused sales of this room type (count treated as 0).
   isPaused         Boolean          @default(false) @map("is_paused")
+  dormitory        Json?
   createdAt        DateTime         @default(now()) @map("created_at")
   updatedAt        DateTime         @updatedAt @map("updated_at")
 
-  @@unique([propertyId, type])
+  @@index([propertyId, type])
   @@index([propertyId])
   @@map("room_types")
   @@schema("properties")
@@ -387,6 +399,7 @@ model PropertyComplianceDoc {
   bankAccountNumberHash      String   @map("bank_account_number_hash")
   ifsc                       String
   accountHolderName          String   @map("account_holder_name")
+  accountType                String   @default("savings") @map("account_type")
   tcAcceptedAt               DateTime @map("tc_accepted_at")
   formCAcknowledgedAt        DateTime @map("form_c_acknowledged_at")
   createdAt                  DateTime @default(now()) @map("created_at")
@@ -400,6 +413,8 @@ model PropertyComplianceDoc {
 enum DocumentType {
   owner_photo
   id_proof
+  id_proof_back
+  udyam_certificate
   pan_card
   gstin_certificate
   rental_agreement
@@ -1290,4 +1305,15 @@ model SupportTicket {
   @@index([raisedByUserId])
   @@map("support_tickets")
   @@schema("support")
+}
+
+model HotelRole {
+  id String @id @default(uuid()) @db.Uuid
+  propertyId String @map("property_id") @db.Uuid
+  name String @db.VarChar(80)
+  permissions String[]
+  members UserPropertyRole[]
+  @@unique([propertyId, name])
+  @@map("hotel_roles")
+  @@schema("auth")
 }
