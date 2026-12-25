@@ -30,7 +30,6 @@ import {
   floorToMinute,
   hourBuckets,
   inUseAt,
-  isOverdue,
   maskGuestId,
   noShowGraceMinutes,
   parseSearch,

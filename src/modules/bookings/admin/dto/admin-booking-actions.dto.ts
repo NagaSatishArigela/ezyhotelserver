@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsISO8601, IsOptional, IsPositive, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsPositive, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 const VOID_REASONS = ['fraud', 'emergency', 'duplicate', 'hotel_request', 'other'] as const;
 const ADMIN_CANCEL_REASONS = ['guest_request', 'hotel_request', 'admin_decision', 'system_error'] as const;
