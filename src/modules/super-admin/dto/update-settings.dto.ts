@@ -110,6 +110,9 @@ export class UpdateSettingsDto {
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
-  @Max(30)
+  // Capped at 0 until payouts net the walk-in commission receivable from the
+  // owner's next payout (CTO review): a rate above 0 would be owed but never
+  // collected. Raise this cap together with the payout netting.
+  @Max(0, { message: 'walkInCommissionPct must stay 0 until payouts can net walk-in commission.' })
   walkInCommissionPct?: number;
 }

@@ -2,6 +2,7 @@ import {
   businessDateOf,
   businessDayBounds,
   checkInHistory,
+  dayCloseDateError,
   checkInTimingError,
   deskSaleLegs,
   deskTotals,
@@ -37,6 +38,31 @@ describe('desk-rules: labels and masks', () => {
 
   it('maskGuestId shows only the last 4 behind dots', () => {
     expect(maskGuestId('1234')).toBe('••1234');
+  });
+
+  it('nationality: Indian / India / IN / Bharat all mean Indian (stored as "Indian")', () => {
+    for (const n of ['Indian', 'india', 'IN', ' Bharat ', 'IND', 'Bharatiya', 'I.N.']) {
+      const v = validateGuestDetails(
+        { roomNumber: '1', guestIdType: 'aadhaar', guestIdLast4: '1234', nationality: n, guestCount: 1, idSeen: true },
+        { requireGuestId: true, maxGuests: 2, roomTakenBy: null },
+      );
+      expect(v).toEqual({ value: expect.objectContaining({ nationality: 'Indian', formCStatus: 'not_needed' }) });
+    }
+    const foreign = validateGuestDetails(
+      { roomNumber: '1', guestIdType: 'passport', guestIdLast4: '1234', nationality: 'Indonesia', guestCount: 1, idSeen: true },
+      { requireGuestId: true, maxGuests: 2, roomTakenBy: null },
+    );
+    expect(foreign).toEqual({ value: expect.objectContaining({ nationality: 'Indonesia', formCStatus: 'pending' }) });
+  });
+
+  it('day close only for today or yesterday (IST business day)', () => {
+    const now = new Date('2026-12-25T10:00:00.000Z'); // 15:30 IST → business day 2026-12-25
+    expect(dayCloseDateError('2026-12-25', now)).toBeNull();
+    expect(dayCloseDateError('2026-12-24', now)).toBeNull();
+    expect(dayCloseDateError('2026-12-23', now)).toBe('You can close only today or yesterday.');
+    expect(dayCloseDateError('2026-12-26', now)).toMatch(/hasn’t started yet/);
+    // 05:00 IST on the 26th still belongs to the 25th's business day.
+    expect(dayCloseDateError('2026-12-24', new Date('2026-12-25T23:30:00.000Z'))).toBeNull();
   });
 
   it('history lines never carry ID digits (M1)', () => {
@@ -190,7 +216,7 @@ describe('desk-rules: walk-ins, notes, Form C, rooms', () => {
   });
   it('out of order', () => {
     expect(outOfOrderError(7, 'AC', 6, 0)).toEqual({ error: 'Enter 0 to 6.' });
-    expect(outOfOrderError(3, 'AC repair', 6, 4)).toEqual({ error: 'Only 2 can be taken out now — 4 are booked in the next 3 hours.', conflict: true });
+    expect(outOfOrderError(3, 'AC repair', 6, 4)).toEqual({ error: 'Only 2 can be taken out now — up to 4 are booked at the same time from now on.', conflict: true });
     expect(outOfOrderError(1, '', 6, 0)).toEqual({ error: 'Add a reason, e.g. "AC repair".' });
     expect(outOfOrderError(0, '', 6, 6)).toBeNull();
   });

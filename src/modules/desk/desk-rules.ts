@@ -21,8 +21,12 @@ export const EARLY_CHECKOUT_CONFIRM_MINUTES = 15;
 export const BUSINESS_DAY_START_HOUR_IST = 6;
 /** Longest guest-register export, in days. */
 export const MAX_REGISTER_DAYS = 31;
-/** Out-of-order changes look this far ahead for booked rooms. */
-export const OUT_OF_ORDER_LOOKAHEAD_HOURS = 3;
+/**
+ * Out-of-order changes check every future booking (CTO review): the peak in
+ * use from now on, over this horizon (the app books at most 90 days ahead for
+ * at most 7 days, so a year covers everything).
+ */
+export const OUT_OF_ORDER_HORIZON_DAYS = 366;
 
 export type GuestIdTypeValue = 'aadhaar' | 'passport' | 'driving_licence' | 'voter_id' | 'other';
 export type DeskPaymentMethodValue = 'cash' | 'hotel_upi' | 'hotel_card';
@@ -87,9 +91,15 @@ export function isIndianMobile(phone10: string): boolean {
   return /^[6-9]\d{9}$/.test(phone10);
 }
 
+const INDIAN_NATIONALITY = new Set(['indian', 'india', 'in', 'ind', 'bharat', 'bharatiya']);
+
+/**
+ * "Indian", "India", "IN", "IND", "Bharat", "Bharatiya" (any case, spaces and
+ * dots ignored) all mean an Indian national; the server stores "Indian".
+ */
 export function isIndianNational(nationality: string | null | undefined): boolean {
-  const n = (nationality ?? '').trim().toLowerCase();
-  return n === 'indian' || n === 'india';
+  const n = (nationality ?? '').trim().toLowerCase().replace(/[\s.]/g, '');
+  return n === '' || INDIAN_NATIONALITY.has(n);
 }
 
 /** "••1234", or null when no ID was recorded. */
@@ -135,6 +145,19 @@ export function businessDayBounds(date: string): { start: Date; end: Date } {
   const { start } = istDayBounds(date);
   const s = new Date(start.getTime() + BUSINESS_DAY_START_HOUR_IST * HOUR_MS);
   return { start: s, end: new Date(s.getTime() + 24 * HOUR_MS) };
+}
+
+/**
+ * Day close is only for today's or yesterday's business day (IST, 6 AM → 6 AM)
+ * (security review L12): a closed report can't be backdated or made ahead.
+ */
+export function dayCloseDateError(day: string, now: Date): string | null {
+  const today = businessDateOf(now);
+  const yesterday = businessDateOf(new Date(now.getTime() - 24 * HOUR_MS));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return 'Dates must be in YYYY-MM-DD format.';
+  if (day > today) return 'You can’t close a day that hasn’t started yet.';
+  if (day !== today && day !== yesterday) return 'You can close only today or yesterday.';
+  return null;
 }
 
 /** Dates from..to inclusive as UTC bounds of IST calendar days. Returns an error text or bounds. */
@@ -376,12 +399,12 @@ export function outOfOrderError(
   count: number,
   reason: string | null | undefined,
   totalRooms: number,
-  bookedPeakNext3h: number,
+  bookedPeakFromNow: number,
 ): { error: string; conflict?: boolean } | null {
   if (!Number.isInteger(count) || count < 0 || count > totalRooms) return { error: `Enter 0 to ${totalRooms}.` };
-  if (totalRooms - count < bookedPeakNext3h) {
+  if (totalRooms - count < bookedPeakFromNow) {
     return {
-      error: `Only ${Math.max(0, totalRooms - bookedPeakNext3h)} can be taken out now — ${bookedPeakNext3h} are booked in the next ${OUT_OF_ORDER_LOOKAHEAD_HOURS} hours.`,
+      error: `Only ${Math.max(0, totalRooms - bookedPeakFromNow)} can be taken out now — up to ${bookedPeakFromNow} are booked at the same time from now on.`,
       conflict: true,
     };
   }

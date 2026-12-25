@@ -25,6 +25,7 @@ import {
   CHECKOUT_GRACE_MINUTES,
   businessDateOf,
   businessDayBounds,
+  dayCloseDateError,
   checkInTimingError,
   deskTotals,
   floorToMinute,
@@ -586,9 +587,11 @@ export class DeskBoardService {
   }
 
   async closeDay(propertyId: string, date: string | undefined, user: AuthUser) {
-    const today = businessDateOf(new Date());
+    const now = new Date();
+    const today = businessDateOf(now);
     const day = date ?? today;
-    if (day > today) throw new BadRequestException('You can’t close a day that hasn’t started yet.');
+    const dayErr = dayCloseDateError(day, now);
+    if (dayErr) throw new BadRequestException(dayErr);
     const actor = await this.repo.actor(user);
     const property = await this.repo.propertyOrThrow(propertyId);
     const existing = await this.prisma.dayClose.findUnique({

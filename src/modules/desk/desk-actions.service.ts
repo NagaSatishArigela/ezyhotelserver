@@ -47,7 +47,7 @@ import { PricingConfig, PricingService } from '../bookings/pricing/pricing.servi
 import { alreadyChargedBase, dueTotal, extensionRates, uncollectedAdminExtensions } from '../bookings/extension-pricing';
 import {
   DeskLeg,
-  OUT_OF_ORDER_LOOKAHEAD_HOURS,
+  OUT_OF_ORDER_HORIZON_DAYS,
   checkInHistory,
   checkInTimingError,
   checkoutHistory,
@@ -990,7 +990,8 @@ export class DeskActionsService {
     const actor = await this.repo.actor(user);
     const rt = await this.repo.roomTypeOrThrow(propertyId, roomId);
     const now = new Date();
-    const until = new Date(now.getTime() + OUT_OF_ORDER_LOOKAHEAD_HOURS * HOUR_MS);
+    // Peak over every future booking, not just the next few hours.
+    const until = new Date(now.getTime() + OUT_OF_ORDER_HORIZON_DAYS * 24 * HOUR_MS);
     const updated = await this.locked(async (tx) => {
       await lockRoomType(tx, rt.id);
       const fresh = (await tx.roomType.findUnique({ where: { id: rt.id } })) ?? rt;

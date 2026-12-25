@@ -17,11 +17,13 @@ import {
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
 import { isValidHhMm, parseHhMm } from '../../common/time/ist';
+import { checkinWindowProblem } from './utils/checkin-window';
+import { BUSY_TRY_AGAIN_MESSAGE, BookingConflictError, TransactionBusyError } from '../bookings/bookings.repository';
 // Pure rate rules shared with the bookings module (no Nest/Prisma inside).
 import { validateRates } from '../bookings/pricing/pricing';
 import { ComplianceService, ComplianceSummary } from './compliance/compliance.service';
 import { REQUIRES_FSSAI } from './constants/amenities';
-import { PropertiesRepository, RoomRateRules } from './properties.repository';
+import { PropertiesRepository, RoomRateRules, RoomUpdateOutcome } from './properties.repository';
 import { roomCountClashes } from './utils/room-count-guard';
 import {
   MAX_STEP,
@@ -386,6 +388,13 @@ export class PropertiesService {
         throw new BadRequestException('Check-in "from" and "to" must be different times.');
       }
     }
+    // CTO P1 #9: without a night desk, app check-ins stay inside 06:00–22:00
+    // IST (checked whenever the window or nightDesk changes).
+    const nightDesk = dto.nightDesk ?? current.nightDesk;
+    if (dto.checkinFrom !== undefined || dto.checkinTo !== undefined || dto.nightDesk !== undefined) {
+      const problem = checkinWindowProblem(checkinFrom, checkinTo, nightDesk);
+      if (problem) throw new BadRequestException(problem);
+    }
 
     const data: Prisma.PropertyUpdateInput = {};
     if (dto.defaultCheckinTime !== undefined) data.defaultCheckinTime = dto.defaultCheckinTime;
@@ -440,9 +449,18 @@ export class PropertiesService {
     }
 
     const now = new Date();
-    const outcome = await this.repo.updateRoomTypeGuarded(roomId, propertyId, data, dto.count, now, (rows, newCount) =>
-      roomCountClashes(rows, newCount, now),
-    );
+    let outcome: RoomUpdateOutcome;
+    try {
+      // The guard compares the peak with the rooms left to sell (new count − out of order).
+      outcome = await this.repo.updateRoomTypeGuarded(roomId, propertyId, data, dto.count, now, (rows, sellableAfter) =>
+        roomCountClashes(rows, sellableAfter, now),
+      );
+    } catch (err) {
+      if (err instanceof TransactionBusyError || err instanceof BookingConflictError) {
+        throw new ConflictException(BUSY_TRY_AGAIN_MESSAGE);
+      }
+      throw err;
+    }
     switch (outcome.kind) {
       case 'not_found':
         throw new NotFoundException('Room not found for this property');
@@ -457,7 +475,7 @@ export class PropertiesService {
           checkOutAt: r.checkOutAt,
         }));
         throw new ConflictException({
-          message: `Up to ${outcome.peak} rooms of this type are booked at the same time. Move or cancel these bookings before lowering the count.`,
+          message: `Up to ${outcome.peak} rooms of this type are booked at the same time (rooms marked out of order don't count). Move or cancel these bookings before lowering the count.`,
           peak: outcome.peak,
           clashes,
         });

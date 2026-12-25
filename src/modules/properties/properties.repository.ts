@@ -12,6 +12,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { occupiedUntil } from '../bookings/capacity';
+import { CAPACITY_STATUSES, lockRoomType, withLockedTransaction } from '../bookings/bookings.repository';
 
 export type PublicPropertySort = 'relevance' | 'price_asc' | 'price_desc' | 'newest';
 
@@ -125,11 +126,14 @@ export class PropertiesRepository {
   }
 
   /**
-   * Room edit with the room-count guard (plan §3.7). Under the same per-room-type
-   * advisory lock the booking paths take, so a booking can't slip in between
-   * the check and the update. When `newCount` lowers the count, the future
-   * active bookings ([checkInAt, blockedUntil) ending after `now`) are loaded
-   * and `guard(rows)` decides: return the clashing rows to refuse, or null.
+   * Room edit with the room-count guard (plan §3.7, CTO P1 #10). Under the same
+   * per-room-type advisory lock the booking paths take (taken first, reads
+   * after, READ COMMITTED — see withLockedTransaction), so a booking can't slip
+   * in between the check and the update. When `newCount` lowers the count, every
+   * stay still holding a room from `now` on — pending/confirmed/in-house stays
+   * and completed stays inside their cleaning buffer — is loaded and
+   * `guard(rows, newCount − outOfOrder)` decides: return the clashing rows to
+   * refuse, or null.
    */
   async updateRoomTypeGuarded(
     roomId: string,
@@ -137,11 +141,10 @@ export class PropertiesRepository {
     data: Prisma.RoomTypeUpdateInput,
     newCount: number | undefined,
     now: Date,
-    guard: (rows: FutureBookingRow[], newCount: number) => { peak: number; clashes: FutureBookingRow[] } | null,
+    guard: (rows: FutureBookingRow[], sellableAfter: number) => { peak: number; clashes: FutureBookingRow[] } | null,
   ): Promise<RoomUpdateOutcome> {
-    return this.prisma.$transaction(async (tx) => {
-      // Same key as bookings.repository lockRoomType().
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${roomId}::text, 0))`;
+    return withLockedTransaction(this.prisma, async (tx) => {
+      await lockRoomType(tx, roomId);
       const room = await tx.roomType.findFirst({ where: { id: roomId, propertyId } });
       if (!room) return { kind: 'not_found' as const };
       if (newCount !== undefined && newCount < room.count) {
@@ -151,7 +154,7 @@ export class PropertiesRepository {
         const rows = await tx.booking.findMany({
           where: {
             roomTypeId: roomId,
-            status: { in: ACTIVE_BOOKING_STATUSES as BookingStatus[] },
+            status: { in: CAPACITY_STATUSES },
             // Overdue in-house guests still occupy a room.
             OR: [{ blockedUntil: { gt: now } }, { status: BookingStatus.checked_in }],
           },
@@ -160,7 +163,7 @@ export class PropertiesRepository {
         });
         const verdict = guard(
           rows.map(({ status, ...r }) => ({ ...r, blockedUntil: occupiedUntil({ ...r, status }, now) })),
-          newCount,
+          newCount - room.outOfOrderCount,
         );
         if (verdict) return { kind: 'clash' as const, peak: verdict.peak, rows: verdict.clashes };
       }

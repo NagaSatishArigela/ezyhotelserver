@@ -653,14 +653,14 @@ describe('day close', () => {
   it('409 when the day is already closed', async () => {
     const { board, prisma } = setup();
     prisma.dayClose.findUnique.mockResolvedValue({ id: 'dc-0', closedByName: 'Anil P' });
-    await expect(board.closeDay(PROP, '2020-01-01', manager)).rejects.toThrow('This day is already closed.');
+    await expect(board.closeDay(PROP, undefined, manager)).rejects.toThrow('This day is already closed.');
     expect(prisma.dayClose.create).not.toHaveBeenCalled();
   });
 
   it('409 when another desk closed it at the same moment (unique index)', async () => {
     const { board, prisma } = setup();
     prisma.dayClose.create.mockRejectedValue(Object.assign(new Error('unique'), { code: 'P2002' }));
-    await expect(board.closeDay(PROP, '2020-01-01', manager)).rejects.toBeInstanceOf(ConflictException);
+    await expect(board.closeDay(PROP, undefined, manager)).rejects.toBeInstanceOf(ConflictException);
   });
 
   it('hides app revenue from a manager unless the owner allows it', async () => {
@@ -672,9 +672,11 @@ describe('day close', () => {
     expect(out2.totals.appRevenuePaise).toBe(0);
   });
 
-  it('refuses a future day', async () => {
-    const { board } = setup();
+  it('refuses a future day and anything before yesterday (L12)', async () => {
+    const { board, prisma } = setup();
     await expect(board.closeDay(PROP, '2999-01-01', manager)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(board.closeDay(PROP, '2020-01-01', manager)).rejects.toThrow('You can close only today or yesterday.');
+    expect(prisma.dayClose.create).not.toHaveBeenCalled();
   });
 });
 
@@ -682,6 +684,20 @@ describe('scan', () => {
   it('a QR of another property gets a plain 409 without naming it', async () => {
     const { board } = setup({ booking: makeBooking({ propertyId: OTHER_PROP }) });
     await expect(board.scan(PROP, 'qr-token', manager)).rejects.toThrow('This QR belongs to a different property. Ask the guest to check their booking.');
+  });
+});
+
+describe('out of order (CTO review: peak over every future booking)', () => {
+  it('refuses when a booking days ahead would not fit, and looks far beyond 3 hours', async () => {
+    const { actions, prisma } = setup({ roomType: makeRoomType({ count: 2 }) });
+    const inFiveDays = Date.now() + 5 * 24 * HOUR;
+    prisma.booking.findMany.mockResolvedValue([
+      { checkInAt: new Date(inFiveDays), checkOutAt: new Date(inFiveDays + 3 * HOUR), blockedUntil: new Date(inFiveDays + 3.5 * HOUR), status: 'confirmed' },
+      { checkInAt: new Date(inFiveDays), checkOutAt: new Date(inFiveDays + 3 * HOUR), blockedUntil: new Date(inFiveDays + 3.5 * HOUR), status: 'confirmed' },
+    ]);
+    await expect(actions.setOutOfOrder(PROP, RT, { count: 1, reason: 'AC repair' } as any, manager)).rejects.toThrow(/up to 2 are booked at the same time from now on/);
+    const where = prisma.booking.findMany.mock.calls[0][0].where;
+    expect(where.checkInAt.lt.getTime() - Date.now()).toBeGreaterThan(300 * 24 * HOUR);
   });
 });
 

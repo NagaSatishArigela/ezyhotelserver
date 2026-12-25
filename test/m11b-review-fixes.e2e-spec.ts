@@ -273,6 +273,47 @@ describe('M11b review fixes (e2e)', () => {
     });
   });
 
+  describe('rules (item 11)', () => {
+    it('without a night desk the check-in window stays inside 06:00–22:00', async () => {
+      const settings = `/properties/${property.id}/settings`;
+      expect(errMsg(await as(ownerToken, 'patch', settings).send({ nightDesk: false, checkinFrom: '05:00' }).expect(400))).toMatch(/between 06:00 and 22:00/);
+      await as(ownerToken, 'patch', settings).send({ nightDesk: true, checkinFrom: '00:00', checkinTo: '23:30' }).expect(200);
+      // Turning the night desk off with a night window is refused too.
+      expect(errMsg(await as(ownerToken, 'patch', settings).send({ nightDesk: false }).expect(400))).toMatch(/night desk/);
+      await as(ownerToken, 'patch', settings).send({ nightDesk: false, checkinFrom: '07:00', checkinTo: '21:00' }).expect(200);
+    });
+
+    it('room-count guard counts rooms out of order and stays still being cleaned', async () => {
+      await f.prisma.roomType.update({ where: { id: room.id }, data: { outOfOrderCount: 1 } });
+      await f.seedBooking(property, room, { status: BookingStatus.checked_in, roomNumber: '1' });
+      await f.seedBooking(property, room, {
+        status: BookingStatus.completed,
+        checkInAt: new Date(Date.now() - 3 * 60 * MINUTE_MS),
+        checkOutAt: new Date(Date.now() - 10 * MINUTE_MS),
+        blockedUntil: new Date(Date.now() + 20 * MINUTE_MS),
+      });
+      // 3 rooms, 1 out of order: dropping to 2 leaves 1 to sell but 2 are in use.
+      const res = await as(ownerToken, 'patch', `/properties/${property.id}/rooms/${room.id}`).send({ count: 2 }).expect(409);
+      expect(res.body.error.peak).toBe(2);
+    });
+
+    it('out of order checks bookings days ahead; nationality "IN" is Indian; day close only today/yesterday; walk-in commission stays 0', async () => {
+      const ahead = new Date(Date.now() + 4 * 24 * 60 * MINUTE_MS);
+      await f.seedBooking(property, room, { checkInAt: ahead });
+      await f.seedBooking(property, room, { checkInAt: ahead });
+      expect(errMsg(await as(managerToken, 'patch', `/owner/properties/${property.id}/rooms/${room.id}/out-of-order`).send({ count: 2, reason: 'AC repair' }).expect(409))).toMatch(/up to 2 are booked/);
+
+      const w = await as(managerToken, 'post', desk('/walk-ins')).send(walkIn({ nationality: 'IN' })).expect(201);
+      expect(w.body).toMatchObject({ nationality: 'Indian', formCStatus: 'not_needed' });
+
+      expect(errMsg(await as(managerToken, 'post', desk('/day-close')).send({ date: '2020-01-01' }).expect(400))).toMatch(/only today or yesterday/);
+
+      const sa = await f.createUser({ globalRole: GlobalRole.SUPER_ADMIN });
+      const saToken = await f.tokenFor(sa);
+      await as(saToken, 'patch', '/super-admin/settings').send({ walkInCommissionPct: 5 }).expect(400);
+    });
+  });
+
   describe('room-number backstop index (CTO P1 #6)', () => {
     it('refuses a second in-house guest with the same room number (case-insensitive) and maps it to the room clash', async () => {
       await f.seedBooking(property, room, { status: BookingStatus.checked_in, roomNumber: 'A1' });

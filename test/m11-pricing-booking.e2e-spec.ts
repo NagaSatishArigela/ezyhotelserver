@@ -462,10 +462,11 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
       expect(Number(get.body.gstHighPct)).toBe(18);
       expect(Number(get.body.walkInCommissionPct)).toBe(0);
 
-      const patch = { maxStayDays: 10, hourlyRateMinPaise: 15_000, hourlyRateMaxPaise: 400_000, dayToHourlyMinRatio: 5, shortStayHoldMinutes: 15, gstThresholdPaise: 800_000, gstLowPct: 6, gstHighPct: 17, gstHourlyBasis: 'charged_amount', walkInCommissionPct: 2 };
+      const patch = { maxStayDays: 10, hourlyRateMinPaise: 15_000, hourlyRateMaxPaise: 400_000, dayToHourlyMinRatio: 5, shortStayHoldMinutes: 15, gstThresholdPaise: 800_000, gstLowPct: 6, gstHighPct: 17, gstHourlyBasis: 'charged_amount', walkInCommissionPct: 0 };
       const saved = await f.http().patch('/super-admin/settings').set('Authorization', `Bearer ${token}`).send(patch).expect(200);
       expect(saved.body).toMatchObject({ maxStayDays: 10, hourlyRateMinPaise: 15_000, gstHourlyBasis: 'charged_amount', shortStayHoldMinutes: 15 });
-      expect(Number(saved.body.walkInCommissionPct)).toBe(2);
+      // walkInCommissionPct is capped at 0 until payouts net it (CTO review).
+      expect(Number(saved.body.walkInCommissionPct)).toBe(0);
 
       // The new max stay applies to the public quote at once.
       const { property, room } = await world();
