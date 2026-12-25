@@ -1,11 +1,13 @@
 /**
  * Boot-time configuration checks. Wired into ConfigModule.forRoot({ validate })
  * so the app refuses to start in production with unsafe settings (fail closed).
- * Outside production nothing is enforced, so local dev and tests keep working
- * with the .env.example placeholders.
+ * Outside production only the sandbox-payment rule is enforced (M5), so local
+ * dev and tests keep working with the .env.example placeholders.
  *
  * Pure function, no Nest imports, so it can be unit tested on its own.
  */
+
+import { sandboxProblem } from '../../modules/finance/gateway/sandbox-policy';
 
 type Env = Record<string, unknown>;
 
@@ -91,6 +93,13 @@ export function productionConfigProblems(env: Env): string[] {
 
 /** ConfigModule `validate` hook: throws in production when anything is unsafe. */
 export function validateEnv(env: Env): Env {
+  // M5: outside production the sandbox gateway is opt-in beyond dev/test and
+  // never runs with the built-in secret there.
+  const provider = str(env, 'PAYMENT_PROVIDER').toLowerCase() || 'sandbox';
+  if (str(env, 'NODE_ENV') !== 'production' && provider === 'sandbox') {
+    const problem = sandboxProblem(env);
+    if (problem) throw new Error(`Refusing to start: ${problem}`);
+  }
   if (str(env, 'NODE_ENV') === 'production') {
     const problems = productionConfigProblems(env);
     if (problems.length > 0) {

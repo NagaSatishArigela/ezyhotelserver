@@ -30,7 +30,7 @@ describe('validateEnv', () => {
   it('enforces nothing outside production', () => {
     const env = { NODE_ENV: 'development', PAYMENT_PROVIDER: 'sandbox' };
     expect(validateEnv(env)).toBe(env);
-    expect(validateEnv({})).toEqual({});
+    expect(validateEnv({ NODE_ENV: 'test' })).toEqual({ NODE_ENV: 'test' });
   });
 
   it('refuses sandbox or missing payment provider in production', () => {
@@ -88,5 +88,26 @@ describe('validateEnv', () => {
 
   it('lists every problem in one error', () => {
     expect(() => validateEnv({ NODE_ENV: 'production' })).toThrow(/Refusing to start in production[\s\S]*DATABASE_URL must be set/);
+  });
+});
+
+describe('validateEnv: sandbox payments outside production (M5)', () => {
+  it('refuses the sandbox without NODE_ENV dev/test unless ALLOW_SANDBOX_PAYMENTS=true', () => {
+    expect(() => validateEnv({})).toThrow(/sandbox payment gateway runs only/);
+    expect(() => validateEnv({ NODE_ENV: 'staging', PAYMENT_PROVIDER: 'sandbox' })).toThrow(/sandbox payment gateway runs only/);
+  });
+
+  it('refuses the built-in secret outside development/test', () => {
+    expect(() => validateEnv({ NODE_ENV: 'staging', ALLOW_SANDBOX_PAYMENTS: 'true' })).toThrow(/SANDBOX_PAYMENT_SECRET must be set/);
+    expect(() =>
+      validateEnv({ NODE_ENV: 'staging', ALLOW_SANDBOX_PAYMENTS: 'true', SANDBOX_PAYMENT_SECRET: 'sandbox_dev_secret' }),
+    ).toThrow(/not the development default/);
+    const ok = { NODE_ENV: 'staging', ALLOW_SANDBOX_PAYMENTS: 'true', SANDBOX_PAYMENT_SECRET: 'a-private-staging-secret' };
+    expect(validateEnv(ok)).toBe(ok);
+  });
+
+  it('a real provider outside production needs no sandbox opt-in', () => {
+    const env = { NODE_ENV: 'staging', PAYMENT_PROVIDER: 'razorpay' };
+    expect(validateEnv(env)).toBe(env);
   });
 });

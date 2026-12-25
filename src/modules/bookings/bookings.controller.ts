@@ -4,7 +4,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
-import { NonProductionGuard } from '../../common/guards/non-production.guard';
+import { SandboxPaymentsGuard } from '../../common/guards/sandbox-payments.guard';
 import { BookingsService } from './bookings.service';
 import { GuestBookingView, guestBookingView, ownGuestView } from './booking-views';
 import { PaymentsService } from './payments.service';
@@ -47,7 +47,7 @@ export class BookingsController {
   }
 
   @ApiOperation({ summary: 'Sandbox only: simulate the checkout widget signing a payment' })
-  @UseGuards(NonProductionGuard) // 404 in production
+  @UseGuards(SandboxPaymentsGuard) // 404 unless sandbox payments are allowed (dev/test or ALLOW_SANDBOX_PAYMENTS)
   @Post(':id/payment/simulate')
   simulatePayment(
     @Param('id', ParseUUIDPipe) id: string,
@@ -107,7 +107,7 @@ export class BookingsController {
   }
 
   @ApiOperation({ summary: 'Sandbox only: simulate the checkout widget signing an extension payment' })
-  @UseGuards(NonProductionGuard) // 404 in production
+  @UseGuards(SandboxPaymentsGuard) // 404 unless sandbox payments are allowed (dev/test or ALLOW_SANDBOX_PAYMENTS)
   @Post(':id/extend/simulate')
   simulateExtension(
     @Param('id', ParseUUIDPipe) id: string,

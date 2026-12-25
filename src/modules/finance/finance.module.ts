@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { LedgerService } from './ledger.service';
 import { PAYMENT_GATEWAY, PaymentGateway } from './gateway/payment-gateway.interface';
 import { SandboxPaymentGateway } from './gateway/sandbox-payment-gateway';
+import { sandboxSecret } from './gateway/sandbox-policy';
 
 /**
  * Finance infrastructure (Layer C): the double-entry LedgerService and the
@@ -32,7 +33,13 @@ import { SandboxPaymentGateway } from './gateway/sandbox-payment-gateway';
         const provider = configured ?? 'sandbox';
         switch (provider) {
           case 'sandbox': {
-            const secret = config.get<string>('SANDBOX_PAYMENT_SECRET') ?? 'sandbox_dev_secret';
+            // M5: only in development/test, or with ALLOW_SANDBOX_PAYMENTS=true
+            // outside production; never the built-in secret outside dev/test.
+            const secret = sandboxSecret({
+              NODE_ENV: config.get<string>('NODE_ENV'),
+              ALLOW_SANDBOX_PAYMENTS: config.get<string>('ALLOW_SANDBOX_PAYMENTS'),
+              SANDBOX_PAYMENT_SECRET: config.get<string>('SANDBOX_PAYMENT_SECRET'),
+            });
             return new SandboxPaymentGateway(secret);
           }
           // case 'razorpay': return new RazorpayPaymentGateway(config); // pilot
