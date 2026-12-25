@@ -166,6 +166,7 @@ describe(BookingsService.name, () => {
     platformSettings: { upsert: jest.fn() },
     booking: { findMany: jest.fn() },
     userPropertyRole: { findFirst: jest.fn() },
+    roomType: { findMany: jest.fn(async () => [] as unknown[]) },
   };
   // Legacy check-in/out callers (M11: the desk checks guests in, not the guest).
   const OWNER_DESK = { id: 'owner-1', globalRole: GlobalRole.USER };
@@ -1134,11 +1135,22 @@ describe(BookingsService.name, () => {
         { createdAt: new Date('2026-06-11T07:00:00.000Z'), totalAmountPaise: 9999, status: BookingStatus.cancelled, bookingType: BookingType.hourly, durationHours: 3, source: 'app' },
       ]);
 
+      // 2 sellable AC rooms (3 − 1 out of order) + a paused suite.
+      prisma.roomType.findMany.mockResolvedValueOnce([
+        { count: 3, outOfOrderCount: 1, isPaused: false },
+        { count: 2, outOfOrderCount: 0, isPaused: true },
+      ]);
       const r = await service.getOwnerAnalytics('prop-1', 30);
 
       expect(r.revenueByDay).toEqual([{ date: '2026-06-11', revenuePaise: 6000 }]);
-      expect(r.lengthMix).toEqual({ '<3h': 1, '3–6h': 1, '6–12h': 0, '12–24h': 0, 'multi-day': 1 });
-      expect(r.totals.avgHours).toBe(11);
+      expect(r.lengthMix).toEqual([
+        { bucket: '<3h', count: 1 },
+        { bucket: '3–6h', count: 1 },
+        { bucket: '6–12h', count: 0 },
+        { bucket: '12–24h', count: 0 },
+        { bucket: 'multi-day', count: 1 },
+      ]);
+      expect(r.totals).toMatchObject({ avgHours: 11, avgHoursPerStay: 11, roomHoursSold: 33, roomHoursSellable: 2 * 30 * 24 });
       expect(r.bySource).toEqual({ app: 3, walk_in: 1 });
     });
 

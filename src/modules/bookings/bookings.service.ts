@@ -102,6 +102,9 @@ export function calculateBookingRefund(booking: Booking): number {
 
 export type LengthBucket = '<3h' | '3–6h' | '6–12h' | '12–24h' | 'multi-day';
 
+/** Length-mix buckets in display order. */
+export const LENGTH_BUCKETS: LengthBucket[] = ['<3h', '3–6h', '6–12h', '12–24h', 'multi-day'];
+
 /** Length-mix bucket for analytics (24 h exactly counts as 12–24h). */
 export function lengthBucket(hours: number): LengthBucket {
   if (hours < 3) return '<3h';
@@ -333,10 +336,18 @@ export class BookingsService {
   }
 
   // Owner analytics over a look-back window: daily revenue (IST days), mix by
-  // type/status/source/length, average stay. Aggregated in-memory (pilot scale).
+  // type/status/source/length, hours sold vs sellable. Aggregated in-memory
+  // (pilot scale). "Earning" = confirmed, checked in or completed, by the
+  // booking's creation time in the window.
   async getOwnerAnalytics(propertyId: string, days: number) {
     const since = new Date(Date.now() - days * 24 * HOUR_MS);
-    const rows = await this.repo.findForAnalytics(propertyId, since);
+    const [rows, roomTypes] = await Promise.all([
+      this.repo.findForAnalytics(propertyId, since),
+      this.prisma.roomType.findMany({
+        where: { propertyId },
+        select: { count: true, outOfOrderCount: true, isPaused: true },
+      }),
+    ]);
 
     const earning = new Set<BookingStatus>([
       BookingStatus.confirmed,
@@ -347,7 +358,7 @@ export class BookingsService {
     const byType: Record<string, number> = { hourly: 0, fullday: 0 };
     const byStatus: Record<string, number> = {};
     const bySource: Record<string, number> = { app: 0, walk_in: 0 };
-    const lengthMix: Record<LengthBucket, number> = {
+    const lengthCounts: Record<LengthBucket, number> = {
       '<3h': 0,
       '3–6h': 0,
       '6–12h': 0,
@@ -366,11 +377,16 @@ export class BookingsService {
         revenuePaise += r.totalAmountPaise;
         earningCount += 1;
         earningHours += r.durationHours;
-        lengthMix[lengthBucket(r.durationHours)] += 1;
+        lengthCounts[lengthBucket(r.durationHours)] += 1;
         const day = istDateString(r.createdAt);
         revenueByDayMap.set(day, (revenueByDayMap.get(day) ?? 0) + r.totalAmountPaise);
       }
     }
+
+    const avgHoursPerStay = earningCount > 0 ? Math.round((earningHours / earningCount) * 10) / 10 : 0;
+    // Sellable room-hours in the window: rooms on sale now × hours in the window.
+    const sellableRoomsNow = roomTypes.reduce((n, rt) => n + sellableRooms(rt), 0);
+    const roomHoursSellable = sellableRoomsNow * days * 24;
 
     return {
       days,
@@ -378,12 +394,16 @@ export class BookingsService {
         bookings: rows.length,
         revenuePaise,
         avgBookingValuePaise: earningCount > 0 ? Math.round(revenuePaise / earningCount) : 0,
-        avgHours: earningCount > 0 ? Math.round((earningHours / earningCount) * 10) / 10 : 0,
+        avgHoursPerStay,
+        /** @deprecated same as avgHoursPerStay (kept for older portal builds). */
+        avgHours: avgHoursPerStay,
+        roomHoursSold: earningHours,
+        roomHoursSellable,
       },
       byType,
       byStatus,
       bySource,
-      lengthMix,
+      lengthMix: LENGTH_BUCKETS.map((bucket) => ({ bucket, count: lengthCounts[bucket] })),
       revenueByDay: [...revenueByDayMap.entries()].map(([date, paise]) => ({ date, revenuePaise: paise })),
     };
   }
