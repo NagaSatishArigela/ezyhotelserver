@@ -38,6 +38,7 @@ import {
   roomTypeName,
   stayHoursError,
 } from './desk-rules';
+import { istDate } from '../bookings/pricing/price-rules';
 import { DeskBookingView, DeskRepository, DeskViewer } from './desk.repository';
 import { OwnerBookingsQueryDto } from './dto/desk.dto';
 
@@ -340,14 +341,17 @@ export class DeskBoardService {
     const end = new Date(from.getTime() + hours * HOUR_MS + property.cleaningBufferMinutes * MINUTE_MS);
     const roomTypes = await this.repo.roomTypes(propertyId);
     const out: Array<Record<string, unknown>> = [];
+    // Festival prices by the stay's IST start date (one lookup for all types).
+    const rules = await this.pricing.activeRules(propertyId, istDate(from));
     for (const rt of roomTypes) {
+      const priced = await this.pricing.roomOn(rt, from, cfg, rules);
       const sellable = sellableRooms(rt);
       const intervals = await blockedIntervals(this.prisma, rt.id, from, end);
       const free = Math.max(0, sellable - peakConcurrent(intervals, from, end));
       let quote: Quote | null = null;
       let reason: string | null = null;
       try {
-        quote = this.pricing.quoteWith(cfg, rt, hours, { walkIn: true });
+        quote = this.pricing.quoteWith(cfg, priced.room, hours, { walkIn: true });
       } catch (err) {
         if (!(err instanceof PricingError)) throw err;
         reason = err.message;
@@ -363,6 +367,7 @@ export class DeskBoardService {
         available: free > 0 && quote !== null,
         quote,
         reason,
+        festival: priced.rule ? { name: priced.rule.name } : null,
         maxOccupancy: rt.maxOccupancy,
       });
     }

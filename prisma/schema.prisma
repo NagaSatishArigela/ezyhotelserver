@@ -87,14 +87,14 @@ model Session {
 // Cross-schema reference: propertyId points to properties.Property.id but
 // has NO Prisma relation/FK to it - properties live in a different schema.
 model UserPropertyRole {
-  id         String       @id @default(uuid()) @db.Uuid
-  userId     String       @map("user_id") @db.Uuid
-  propertyId String       @map("property_id") @db.Uuid
-  hotelRoleId String? @map("hotel_role_id") @db.Uuid
-  hotelRole HotelRole? @relation(fields: [hotelRoleId], references: [id], onDelete: Restrict)
-  role       PropertyRole
-  user       User         @relation(fields: [userId], references: [id])
-  createdAt  DateTime     @default(now()) @map("created_at")
+  id          String       @id @default(uuid()) @db.Uuid
+  userId      String       @map("user_id") @db.Uuid
+  propertyId  String       @map("property_id") @db.Uuid
+  hotelRoleId String?      @map("hotel_role_id") @db.Uuid
+  hotelRole   HotelRole?   @relation(fields: [hotelRoleId], references: [id], onDelete: Restrict)
+  role        PropertyRole
+  user        User         @relation(fields: [userId], references: [id])
+  createdAt   DateTime     @default(now()) @map("created_at")
 
   @@unique([userId, propertyId])
   @@index([userId])
@@ -234,18 +234,18 @@ model Property {
   revisionNotes Json?          @map("revision_notes")
 
   // --- Step 1: Basic info ---
-  otherAccommodation Json? @map("other_accommodation")
-  propertyType    PropertyType?     @map("property_type")
-  propertyDetails Json?             @map("property_details")
-  bookingPolicy   BookingPolicy?    @map("booking_policy")
-  category        PropertyCategory?
-  businessEntity  BusinessEntity?   @map("business_entity")
-  description     String?           @db.VarChar(200)
-  ownerFirstName  String?           @map("owner_first_name")
-  ownerMiddleName String?           @map("owner_middle_name")
-  ownerLastName   String?           @map("owner_last_name")
+  otherAccommodation Json?             @map("other_accommodation")
+  propertyType       PropertyType?     @map("property_type")
+  propertyDetails    Json?             @map("property_details")
+  bookingPolicy      BookingPolicy?    @map("booking_policy")
+  category           PropertyCategory?
+  businessEntity     BusinessEntity?   @map("business_entity")
+  description        String?           @db.VarChar(200)
+  ownerFirstName     String?           @map("owner_first_name")
+  ownerMiddleName    String?           @map("owner_middle_name")
+  ownerLastName      String?           @map("owner_last_name")
 
-  receptionMobile String? @map("reception_mobile") @db.VarChar(10)
+  receptionMobile   String? @map("reception_mobile") @db.VarChar(10)
   receptionLandline String? @map("reception_landline") @db.VarChar(16)
 
   // --- Step 2: Location ---
@@ -290,10 +290,10 @@ model Property {
   isActive             Boolean        @default(true) @map("is_active")
 
   // --- M7: Reviews & Ratings (denormalised for fast reads) ---
-  ratingAvg        Float?   @map("rating_avg")
-  ratingCount      Int      @default(0) @map("rating_count")
-  ratingBreakdown  Json?    @map("rating_breakdown")
-  ratingDimensions Json?    @map("rating_dimensions")
+  ratingAvg        Float? @map("rating_avg")
+  ratingCount      Int    @default(0) @map("rating_count")
+  ratingBreakdown  Json?  @map("rating_breakdown")
+  ratingDimensions Json?  @map("rating_dimensions")
 
   @@index([ownerId])
   @@index([status])
@@ -330,6 +330,42 @@ model RoomType {
   @@index([propertyId, type])
   @@index([propertyId])
   @@map("room_types")
+  @@schema("properties")
+}
+
+// Festival pricing: dated price rules the owner sets ahead of time. Dates
+// are IST calendar dates, both included. roomTypeId null = every room type.
+// percent mode moves hourly and day prices by the same percent (-50..+50);
+// fixed mode sets one room type's festival prices. Applied by check-in date;
+// never more than 50% above normal; bookings keep the prices they were made at.
+enum PriceRuleMode {
+  percent
+  fixed
+
+  @@schema("properties")
+}
+
+model PriceRule {
+  id               String        @id @default(uuid()) @db.Uuid
+  propertyId       String        @map("property_id") @db.Uuid
+  roomTypeId       String?       @map("room_type_id") @db.Uuid
+  name             String        @db.VarChar(80)
+  startsOn         DateTime      @map("starts_on") @db.Date
+  endsOn           DateTime      @map("ends_on") @db.Date
+  mode             PriceRuleMode
+  percent          Int?
+  hourlyRatePaise  Int?          @map("hourly_rate_paise")
+  fulldayRatePaise Int?          @map("fullday_rate_paise")
+  // Ready-made festival this rule was switched on from (one per hotel).
+  presetKey        String?       @map("preset_key") @db.VarChar(40)
+  isActive         Boolean       @default(true) @map("is_active")
+  createdById      String?       @map("created_by_id") @db.Uuid
+  createdAt        DateTime      @default(now()) @map("created_at")
+  updatedAt        DateTime      @updatedAt @map("updated_at")
+
+  @@unique([propertyId, presetKey])
+  @@index([propertyId, startsOn, endsOn])
+  @@map("price_rules")
   @@schema("properties")
 }
 
@@ -571,11 +607,11 @@ enum BookingAdminActionType {
 // Property.ownerId at creation time so the notifications listener can route
 // owner-facing notifications without a cross-schema join.
 model Booking {
-  id         String @id @default(uuid()) @db.Uuid
-  bookingRef String @unique @map("booking_ref")
-  propertyId String @map("property_id") @db.Uuid
-  roomTypeId String @map("room_type_id") @db.Uuid
-  ownerId    String @map("owner_id") @db.Uuid
+  id         String  @id @default(uuid()) @db.Uuid
+  bookingRef String  @unique @map("booking_ref")
+  propertyId String  @map("property_id") @db.Uuid
+  roomTypeId String  @map("room_type_id") @db.Uuid
+  ownerId    String  @map("owner_id") @db.Uuid
   // Null for walk-in guests booked at the desk without an app account.
   guestId    String? @map("guest_id") @db.Uuid
 
@@ -594,7 +630,7 @@ model Booking {
   blockedUntil    DateTime @map("blocked_until")
   fullDays        Int      @default(0) @map("full_days")
   extraHours      Int      @default(0) @map("extra_hours")
-  gstRatePct      Decimal  @default(18.00) @db.Decimal(5, 2) @map("gst_rate_pct")
+  gstRatePct      Decimal  @default(18.00) @map("gst_rate_pct") @db.Decimal(5, 2)
   pricingSnapshot Json?    @map("pricing_snapshot")
 
   // M11: desk check-in details. Room numbers are assigned at check-in, in
@@ -1073,30 +1109,30 @@ enum ReviewStatus {
 // propertyId/guestId/ownerId are cross-schema UUID references (no Prisma FK).
 model Review {
   id         String @id @default(uuid()) @db.Uuid
-  bookingId  String @unique           @map("booking_id")  @db.Uuid
-  propertyId String                   @map("property_id") @db.Uuid
-  guestId    String                   @map("guest_id")    @db.Uuid
-  ownerId    String                   @map("owner_id")    @db.Uuid
+  bookingId  String @unique @map("booking_id") @db.Uuid
+  propertyId String @map("property_id") @db.Uuid
+  guestId    String @map("guest_id") @db.Uuid
+  ownerId    String @map("owner_id") @db.Uuid
 
   // Sub-scores: 1-5 integer stars each
-  scoreOverall     Int @map("score_overall")
-  scoreCleanliness Int @map("score_cleanliness")
-  scoreAmenities   Int @map("score_amenities")
-  scoreAccuracy    Int @map("score_accuracy")
-  scoreValue       Int @map("score_value")
-  scoreCheckin     Int @map("score_checkin")
+  scoreOverall     Int     @map("score_overall")
+  scoreCleanliness Int     @map("score_cleanliness")
+  scoreAmenities   Int     @map("score_amenities")
+  scoreAccuracy    Int     @map("score_accuracy")
+  scoreValue       Int     @map("score_value")
+  scoreCheckin     Int     @map("score_checkin")
   // Weighted average: cleanliness*0.25 + amenities*0.20 + accuracy*0.20 + value*0.20 + checkin*0.15
-  displayScore     Decimal @db.Decimal(3, 2) @map("display_score")
+  displayScore     Decimal @map("display_score") @db.Decimal(3, 2)
 
-  reviewText String?  @db.Text        @map("review_text")
-  photoUrls  String[]                 @map("photo_urls")
+  reviewText String?  @map("review_text") @db.Text
+  photoUrls  String[] @map("photo_urls")
 
   status ReviewStatus @default(pending)
 
-  ownerReply         String?  @db.Text @map("owner_reply")
-  ownerRepliedAt     DateTime?         @map("owner_replied_at")
-  replyWindowEnd     DateTime?         @map("reply_window_end")
-  replyReminderSent  Boolean  @default(false) @map("reply_reminder_sent")
+  ownerReply        String?   @map("owner_reply") @db.Text
+  ownerRepliedAt    DateTime? @map("owner_replied_at")
+  replyWindowEnd    DateTime? @map("reply_window_end")
+  replyReminderSent Boolean   @default(false) @map("reply_reminder_sent")
 
   windowOpensAt DateTime  @map("window_opens_at")
   expiresAt     DateTime  @map("expires_at")
@@ -1105,7 +1141,7 @@ model Review {
   publishedAt   DateTime? @map("published_at")
 
   createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt      @map("updated_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
 
   flags    ReviewFlag[]
   auditLog ReviewAuditLog[]
@@ -1120,11 +1156,11 @@ model Review {
 
 model ReviewFlag {
   id        String   @id @default(uuid()) @db.Uuid
-  reviewId  String                    @map("review_id") @db.Uuid
-  flaggedBy String                    @map("flagged_by") @db.Uuid
-  flagRole  String                    @map("flag_role")  // 'guest' | 'owner' | 'system' | 'admin'
+  reviewId  String   @map("review_id") @db.Uuid
+  flaggedBy String   @map("flagged_by") @db.Uuid
+  flagRole  String   @map("flag_role") // 'guest' | 'owner' | 'system' | 'admin'
   reason    String?
-  createdAt DateTime @default(now())  @map("created_at")
+  createdAt DateTime @default(now()) @map("created_at")
 
   review Review @relation(fields: [reviewId], references: [id])
 
@@ -1134,15 +1170,15 @@ model ReviewFlag {
 }
 
 model ReviewAuditLog {
-  id        String        @id @default(uuid()) @db.Uuid
-  reviewId  String                             @map("review_id") @db.Uuid
-  actor     String
-  actorRole String                             @map("actor_role")
-  action    String
-  fromStatus ReviewStatus?                     @map("from_status")
-  toStatus   ReviewStatus?                     @map("to_status")
-  reason    String?
-  createdAt DateTime      @default(now())      @map("created_at")
+  id         String        @id @default(uuid()) @db.Uuid
+  reviewId   String        @map("review_id") @db.Uuid
+  actor      String
+  actorRole  String        @map("actor_role")
+  action     String
+  fromStatus ReviewStatus? @map("from_status")
+  toStatus   ReviewStatus? @map("to_status")
+  reason     String?
+  createdAt  DateTime      @default(now()) @map("created_at")
 
   review Review @relation(fields: [reviewId], references: [id])
 
@@ -1173,17 +1209,17 @@ enum PayoutItemStatus {
 }
 
 model PayoutBatch {
-  id            String            @id @default(uuid()) @db.Uuid
-  batchRef      String            @unique @map("batch_ref")
-  cycleStartAt  DateTime          @map("cycle_start_at")
-  cycleEndAt    DateTime          @map("cycle_end_at")
-  status        PayoutBatchStatus @default(pending)
-  totalGrossPaise Int             @default(0) @map("total_gross_paise")
-  totalTdsPaise   Int             @default(0) @map("total_tds_paise")
-  totalNetPaise   Int             @default(0) @map("total_net_paise")
-  itemCount       Int             @default(0) @map("item_count")
-  createdAt     DateTime          @default(now()) @map("created_at")
-  updatedAt     DateTime          @updatedAt @map("updated_at")
+  id              String            @id @default(uuid()) @db.Uuid
+  batchRef        String            @unique @map("batch_ref")
+  cycleStartAt    DateTime          @map("cycle_start_at")
+  cycleEndAt      DateTime          @map("cycle_end_at")
+  status          PayoutBatchStatus @default(pending)
+  totalGrossPaise Int               @default(0) @map("total_gross_paise")
+  totalTdsPaise   Int               @default(0) @map("total_tds_paise")
+  totalNetPaise   Int               @default(0) @map("total_net_paise")
+  itemCount       Int               @default(0) @map("item_count")
+  createdAt       DateTime          @default(now()) @map("created_at")
+  updatedAt       DateTime          @updatedAt @map("updated_at")
 
   items PayoutItem[]
 
@@ -1194,20 +1230,20 @@ model PayoutBatch {
 }
 
 model PayoutItem {
-  id              String          @id @default(uuid()) @db.Uuid
-  batchId         String          @map("batch_id") @db.Uuid
-  propertyId      String          @map("property_id") @db.Uuid
-  ownerId         String          @map("owner_id") @db.Uuid
-  status          PayoutItemStatus @default(pending)
-  bookingCount    Int             @default(0) @map("booking_count")
-  grossAmountPaise Int            @default(0) @map("gross_amount_paise")
-  tdsPaise         Int            @default(0) @map("tds_paise")
-  netAmountPaise   Int            @default(0) @map("net_amount_paise")
-  holdReason      String?         @map("hold_reason")
-  bankRef         String?         @map("bank_ref")
-  releasedAt      DateTime?       @map("released_at")
-  createdAt       DateTime        @default(now()) @map("created_at")
-  updatedAt       DateTime        @updatedAt @map("updated_at")
+  id               String           @id @default(uuid()) @db.Uuid
+  batchId          String           @map("batch_id") @db.Uuid
+  propertyId       String           @map("property_id") @db.Uuid
+  ownerId          String           @map("owner_id") @db.Uuid
+  status           PayoutItemStatus @default(pending)
+  bookingCount     Int              @default(0) @map("booking_count")
+  grossAmountPaise Int              @default(0) @map("gross_amount_paise")
+  tdsPaise         Int              @default(0) @map("tds_paise")
+  netAmountPaise   Int              @default(0) @map("net_amount_paise")
+  holdReason       String?          @map("hold_reason")
+  bankRef          String?          @map("bank_ref")
+  releasedAt       DateTime?        @map("released_at")
+  createdAt        DateTime         @default(now()) @map("created_at")
+  updatedAt        DateTime         @updatedAt @map("updated_at")
 
   batch    PayoutBatch         @relation(fields: [batchId], references: [id])
   bookings PayoutBookingLink[]
@@ -1239,28 +1275,28 @@ model PayoutBookingLink {
 
 model PlatformSettings {
   id                      String   @id @default("singleton")
-  commissionPct           Decimal  @default(15.00) @db.Decimal(5, 2) @map("commission_pct")
-  tdsPct                  Decimal  @default(1.00)  @db.Decimal(5, 2) @map("tds_pct")
-  payoutDayOfWeek         Int      @default(1)     @map("payout_day_of_week")
-  minBookingHours         Int      @default(1)     @map("min_booking_hours")
-  maxBookingHours         Int      @default(24)    @map("max_booking_hours")
-  cancellationWindowHours Int      @default(24)    @map("cancellation_window_hours")
+  commissionPct           Decimal  @default(15.00) @map("commission_pct") @db.Decimal(5, 2)
+  tdsPct                  Decimal  @default(1.00) @map("tds_pct") @db.Decimal(5, 2)
+  payoutDayOfWeek         Int      @default(1) @map("payout_day_of_week")
+  minBookingHours         Int      @default(1) @map("min_booking_hours")
+  maxBookingHours         Int      @default(24) @map("max_booking_hours")
+  cancellationWindowHours Int      @default(24) @map("cancellation_window_hours")
   // M11: per-hour pricing with a full-day cap
-  maxStayDays             Int      @default(7)      @map("max_stay_days")
-  hourlyRateMinPaise      Int      @default(10000)  @map("hourly_rate_min_paise")
+  maxStayDays             Int      @default(7) @map("max_stay_days")
+  hourlyRateMinPaise      Int      @default(10000) @map("hourly_rate_min_paise")
   hourlyRateMaxPaise      Int      @default(500000) @map("hourly_rate_max_paise")
-  dayToHourlyMinRatio     Decimal  @default(4.00) @db.Decimal(5, 2) @map("day_to_hourly_min_ratio")
-  shortStayHoldMinutes    Int      @default(10)     @map("short_stay_hold_minutes")
+  dayToHourlyMinRatio     Decimal  @default(4.00) @map("day_to_hourly_min_ratio") @db.Decimal(5, 2)
+  shortStayHoldMinutes    Int      @default(10) @map("short_stay_hold_minutes")
   // GST by tariff slab. The CA confirms the final rule; keep it in settings.
   gstThresholdPaise       Int      @default(750000) @map("gst_threshold_paise")
-  gstLowPct               Decimal  @default(5.00)  @db.Decimal(5, 2) @map("gst_low_pct")
-  gstHighPct              Decimal  @default(18.00) @db.Decimal(5, 2) @map("gst_high_pct")
+  gstLowPct               Decimal  @default(5.00) @map("gst_low_pct") @db.Decimal(5, 2)
+  gstHighPct              Decimal  @default(18.00) @map("gst_high_pct") @db.Decimal(5, 2)
   // room_day_price: test the room's full-day price against the threshold
   // charged_amount: test the per-day amount actually charged
   gstHourlyBasis          String   @default("room_day_price") @map("gst_hourly_basis") @db.VarChar(20)
-  walkInCommissionPct     Decimal  @default(0.00)  @db.Decimal(5, 2) @map("walk_in_commission_pct")
-  updatedAt               DateTime @updatedAt      @map("updated_at")
-  updatedBy               String?  @db.Uuid        @map("updated_by")
+  walkInCommissionPct     Decimal  @default(0.00) @map("walk_in_commission_pct") @db.Decimal(5, 2)
+  updatedAt               DateTime @updatedAt @map("updated_at")
+  updatedBy               String?  @map("updated_by") @db.Uuid
 
   @@map("platform_settings")
   @@schema("platform")
@@ -1308,11 +1344,12 @@ model SupportTicket {
 }
 
 model HotelRole {
-  id String @id @default(uuid()) @db.Uuid
-  propertyId String @map("property_id") @db.Uuid
-  name String @db.VarChar(80)
+  id          String             @id @default(uuid()) @db.Uuid
+  propertyId  String             @map("property_id") @db.Uuid
+  name        String             @db.VarChar(80)
   permissions String[]
-  members UserPropertyRole[]
+  members     UserPropertyRole[]
+
   @@unique([propertyId, name])
   @@map("hotel_roles")
   @@schema("auth")

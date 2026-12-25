@@ -820,9 +820,12 @@ export class DeskActionsService {
     const guest = validateWalkInGuest(dto);
     if ('error' in guest) throw new BadRequestException(guest.error);
 
+    // Festival prices go by today's IST date; the booking keeps them.
+    const priced = await this.pricing.roomOn(rt, new Date(), cfg);
     let quote: Quote;
     try {
-      quote = this.pricing.quoteWith(cfg, rt, dto.hours, { walkIn: true });
+      quote = this.pricing.quoteWith(cfg, priced.room, dto.hours, { walkIn: true });
+      if (priced.rule) quote.snapshot = { ...quote.snapshot, priceRule: priced.rule };
     } catch (err) {
       if (err instanceof PricingError) throw new BadRequestException(err.message);
       throw err;
