@@ -55,14 +55,17 @@ request. Deployments use Railway and occur only after CI succeeds:
    values for every secret in `.env.example`.
 3. Configure the public domain and set `ALLOWED_ORIGINS` to the corresponding
    portal URL. Railway supplies `PORT` automatically.
-   In each API service's Deploy settings, set the **Pre-deploy command** to
-   `npx prisma migrate deploy` and allow at least 300 seconds for it.
+   Migrations are applied automatically when the container starts
+   (`scripts/start-prod.sh`, see [docs/deploy-migrations.md](docs/deploy-migrations.md)).
+   Leave **Custom Start Command** empty so the image's entrypoint runs. A
+   **Pre-deploy command** of `npm run migrate:deploy` is optional; if one is
+   set, the start script then finds nothing pending.
 4. In GitHub, create protected `staging` and `production` environments. Add a
    `RAILWAY_TOKEN` secret to each one using a Railway **project token scoped to
    that environment**. Require approval for `production`.
 
-Railway runs the pre-deploy migration with private-network access to the target
-database; if it fails, the new API version is not started.
+If a migration fails, the new API version does not start and the previous
+deployment keeps serving.
 
 Targeted auth tests can be run with:
 

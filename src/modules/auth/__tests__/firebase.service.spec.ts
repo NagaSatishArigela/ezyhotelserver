@@ -3,11 +3,14 @@ import { UnauthorizedException } from '@nestjs/common';
 const apps: unknown[] = [];
 const initializeApp = jest.fn();
 const cert = jest.fn();
-jest.mock('firebase-admin', () => ({
-  apps,
+// firebase-admin v13+ modular entry points.
+jest.mock('firebase-admin/app', () => ({
+  getApps: () => apps,
   initializeApp: (...a: unknown[]) => initializeApp(...a),
-  credential: { cert: (...a: unknown[]) => cert(...a) },
-  auth: () => ({ verifyIdToken: jest.fn(async () => ({ uid: 'u1' })) }),
+  cert: (...a: unknown[]) => cert(...a),
+}));
+jest.mock('firebase-admin/auth', () => ({
+  getAuth: () => ({ verifyIdToken: jest.fn(async () => ({ uid: 'u1' })) }),
 }));
 
 import { FirebaseService } from '../services/firebase.service';
