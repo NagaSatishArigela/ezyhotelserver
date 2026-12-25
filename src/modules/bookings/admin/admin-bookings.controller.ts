@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Booking, GlobalRole } from '@prisma/client';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
@@ -12,9 +12,11 @@ import {
   AdminBookingKpis,
   AdminBookingListResult,
   AdminBookingsService,
+  AdminExtensionQuote,
 } from './admin-bookings.service';
 import {
   AdminCancelBookingDto,
+  AdminExtendQuoteDto,
   ExtendBookingDto,
   FlagBookingDto,
   ForceCheckoutBookingDto,
@@ -98,7 +100,14 @@ export class AdminBookingsController {
     return this.adminBookings.forceCheckout(id, user.id, body);
   }
 
-  @ApiOperation({ summary: 'Extend a checked-in booking checkout time' })
+  @ApiOperation({ summary: 'Price extra hours for a checked-in booking (and whether a room is free)' })
+  @HttpCode(HttpStatus.OK)
+  @Post(':id/extend/quote')
+  extendQuote(@Param('id', ParseUUIDPipe) id: string, @Body() body: AdminExtendQuoteDto): Promise<AdminExtensionQuote> {
+    return this.adminBookings.extendQuote(id, body.hours);
+  }
+
+  @ApiOperation({ summary: 'Extend a checked-in booking by whole hours (amount recorded as due)' })
   @Post(':id/extend')
   extend(
     @Param('id', ParseUUIDPipe) id: string,

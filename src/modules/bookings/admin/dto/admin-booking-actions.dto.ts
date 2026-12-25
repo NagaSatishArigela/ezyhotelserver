@@ -60,41 +60,28 @@ export class ForceCheckoutBookingDto {
   reasonText: string;
 }
 
-/**
- * POST /admin/bookings/:id/extend (M5 spec §3.5, M11). The server prices the
- * extra hours (per-hour with the full-day cap); give either `hours` or a
- * `newCheckOutAt` a whole number of hours after the current check-out. A
- * reason is mandatory. Admin extensions take no payment: the amount is
- * recorded as due on the extension, not posted to the ledger.
- */
-export class ExtendBookingDto {
-  @ApiPropertyOptional({ description: 'Extra whole hours (alternative to newCheckOutAt)', minimum: 1, maximum: 720 })
-  @IsOptional()
+/** POST /admin/bookings/:id/extend/quote `{ hours }`. */
+export class AdminExtendQuoteDto {
+  @ApiProperty({ description: 'Extra whole hours', minimum: 1, maximum: 168 })
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(720)
-  hours?: number;
+  @Max(168)
+  hours: number;
+}
 
-  @ApiPropertyOptional({ description: 'New check-out timestamp (ISO 8601), whole hours after the current one' })
-  @IsOptional()
-  @IsISO8601()
-  newCheckOutAt?: string;
-
+/**
+ * POST /admin/bookings/:id/extend `{ hours, reasonText }` (M5 spec §3.5, M11b).
+ * The server prices the extra hours (per-hour with the full-day cap at the
+ * booking's snapshot rates). Admin extensions take no payment: the amount is
+ * recorded as due (amountDuePaise on desk views) until the desk collects it.
+ */
+export class ExtendBookingDto extends AdminExtendQuoteDto {
   @ApiProperty({ description: 'Why the admin is extending this stay (audit trail)', minLength: 5 })
   @IsString()
   @MinLength(5)
   @MaxLength(200)
   reasonText: string;
-
-  @ApiPropertyOptional({
-    description: 'Deprecated and ignored: the server prices the extension. Accepted so old clients keep working.',
-  })
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @IsPositive()
-  extensionAmountPaise?: number;
 }
 
 /** POST /admin/bookings/:id/flag (M5 spec §3.5). */

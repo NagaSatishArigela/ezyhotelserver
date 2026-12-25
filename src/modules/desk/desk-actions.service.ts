@@ -41,6 +41,7 @@ import {
 import { longestStayFrom, peakConcurrent, sellableRooms } from '../bookings/capacity';
 import { PricingError, Quote } from '../bookings/pricing/pricing';
 import { PricingConfig, PricingService } from '../bookings/pricing/pricing.service';
+import { alreadyChargedBase, extensionRates } from '../bookings/extension-pricing';
 import {
   DeskLeg,
   OUT_OF_ORDER_LOOKAHEAD_HOURS,
@@ -652,12 +653,11 @@ export class DeskActionsService {
   }
 
   /**
-   * Price an extension. "Already charged" = the booking's base plus earlier
-   * DESK extensions. Desk money never folds into booking.baseAmountPaise
-   * (payouts read that column and must exclude hotel-held money); app/guest
-   * extensions are expected to fold into baseAmountPaise, so they are not added
-   * again here. Desk extensions use the walk-in commission rate (money held by
-   * the hotel — see the final report's question).
+   * Price an extension: price(new total) − alreadyChargedBase (booking base,
+   * which holds app extensions, + desk + admin extensions), at the booking's
+   * snapshot rates. Desk money never folds into booking.baseAmountPaise
+   * (payouts read that column and must exclude hotel-held money). Desk
+   * extensions use the walk-in commission rate (money held by the hotel).
    */
   private async priceExtension(booking: Booking, rt: RoomType, cfg: PricingConfig, hours: number) {
     if (booking.status !== BookingStatus.checked_in) {
@@ -670,13 +670,17 @@ export class DeskActionsService {
         `Stays can be at most ${cfg.maxStayDays} days. This one can be extended by up to ${Math.max(0, maxHours - booking.durationHours)} h.`,
       );
     }
-    const desk = await this.prisma.bookingExtension.aggregate({
-      where: { bookingId: booking.id, actor: ExtensionActor.desk },
-      _sum: { amountPaise: true },
-    });
-    const alreadyCharged = booking.baseAmountPaise + (desk._sum.amountPaise ?? 0);
+    const alreadyCharged = await alreadyChargedBase(this.prisma, booking);
     try {
-      return this.pricing.extensionWith(cfg, rt, booking.durationHours, hours, alreadyCharged, Number(booking.gstRatePct), { walkIn: true });
+      return this.pricing.extensionWith(
+        cfg,
+        extensionRates(booking, rt),
+        booking.durationHours,
+        hours,
+        alreadyCharged,
+        Number(booking.gstRatePct),
+        { walkIn: true },
+      );
     } catch (err) {
       if (err instanceof PricingError) throw new BadRequestException(err.message);
       throw err;

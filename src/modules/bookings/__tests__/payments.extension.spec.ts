@@ -155,8 +155,16 @@ describe('PaymentsService guest extension', () => {
       // 7 h → capped at the ₹5,000 day price; ₹4,000 already paid → ₹1,000 more.
       expect(q).toMatchObject({ newTotalHours: 7, amountPaise: 100000, capApplied: true });
       expect(prisma.bookingExtension.aggregate).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { bookingId: 'booking-1', actor: 'desk' } }),
+        expect.objectContaining({ where: { bookingId: 'booking-1', actor: { in: ['desk', 'admin'] } } }),
       );
+    });
+
+    it('prices extra hours at the rates saved on the booking, not the room’s current rates', async () => {
+      // Owner raised the room to ₹1,500/h after the booking; the snapshot still says ₹800/h.
+      repo.findRoomType.mockResolvedValue({ id: 'room-1', count: 1, outOfOrderCount: 0, isPaused: false, hourlyRatePaise: 150000, fulldayRatePaise: 900000 });
+      repo.findById.mockResolvedValue(buildBooking({ pricingSnapshot: { hourlyRatePaise: 80000, fulldayRatePaise: 500000 } } as never));
+      const q = await service.quoteExtension('booking-1', 'guest-1', 2);
+      expect(q).toMatchObject({ amountPaise: 160000 });
     });
 
     it('refuses bookings that are finished', async () => {

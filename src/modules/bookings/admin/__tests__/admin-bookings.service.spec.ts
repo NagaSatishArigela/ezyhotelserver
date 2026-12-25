@@ -62,7 +62,11 @@ describe(AdminBookingsService.name, () => {
     updateIfStatus: jest.fn(),
     extendWithCapacityCheck: jest.fn(),
   };
-  const prisma = { platformSettings: { upsert: jest.fn() } };
+  const prisma = {
+    platformSettings: { upsert: jest.fn() },
+    bookingExtension: { aggregate: jest.fn(async () => ({ _sum: { amountPaise: null } })) },
+    booking: { findMany: jest.fn(async () => []) },
+  };
   const repo = {
     findManyForAdmin: jest.fn(),
     getKpis: jest.fn(),
@@ -114,6 +118,7 @@ describe(AdminBookingsService.name, () => {
       repo as unknown as AdminBookingsRepository,
       events as never,
       new PricingService(prisma as never),
+      prisma as never,
     );
   });
 
@@ -456,25 +461,13 @@ describe(AdminBookingsService.name, () => {
     it('throws ConflictException if the booking is not checked in', async () => {
       bookingsRepo.findById.mockResolvedValue(buildBooking({ status: BookingStatus.confirmed }));
 
-      await expect(
-        service.extend('booking-1', 'admin-1', { newCheckOutAt: '2026-06-13T20:00:00.000Z', reasonText }),
-      ).rejects.toThrow(ConflictException);
-    });
-
-    it('throws BadRequestException if newCheckOutAt is not after the current checkout', async () => {
-      bookingsRepo.findById.mockResolvedValue(checkedInBooking);
-
-      await expect(
-        service.extend('booking-1', 'admin-1', { newCheckOutAt: '2026-06-13T17:00:00.000Z', reasonText }),
-      ).rejects.toThrow(BadRequestException);
+      await expect(service.extend('booking-1', 'admin-1', { hours: 2, reasonText })).rejects.toThrow(ConflictException);
     });
 
     it('throws BadRequestException if the extension is not whole hours', async () => {
       bookingsRepo.findById.mockResolvedValue(checkedInBooking);
 
-      await expect(
-        service.extend('booking-1', 'admin-1', { newCheckOutAt: '2026-06-13T19:30:00.000Z', reasonText }),
-      ).rejects.toThrow(BadRequestException);
+      await expect(service.extend('booking-1', 'admin-1', { hours: 1.5, reasonText })).rejects.toThrow(BadRequestException);
     });
 
     it('throws BadRequestException past the longest stay', async () => {
@@ -489,9 +482,7 @@ describe(AdminBookingsService.name, () => {
       bookingsRepo.findById.mockResolvedValue(checkedInBooking);
       bookingsRepo.extendWithCapacityCheck.mockRejectedValue(new SlotUnavailableError());
 
-      await expect(
-        service.extend('booking-1', 'admin-1', { newCheckOutAt: '2026-06-13T20:00:00.000Z', reasonText }),
-      ).rejects.toThrow(ConflictException);
+      await expect(service.extend('booking-1', 'admin-1', { hours: 2, reasonText })).rejects.toThrow(ConflictException);
     });
 
     it('throws ConflictException if the booking moved meanwhile', async () => {
@@ -510,18 +501,13 @@ describe(AdminBookingsService.name, () => {
         extension: { id: 'ext-1' },
       });
 
-      await service.extend('booking-1', 'admin-1', {
-        newCheckOutAt: '2026-06-13T20:00:00.000Z',
-        reasonText,
-        extensionAmountPaise: 1, // ignored: the server prices it
-      });
+      await service.extend('booking-1', 'admin-1', { hours: 2, reasonText });
 
       // 3 h → 5 h at ₹800/h (cap ₹5,000): +₹1,600 base, 5 % GST = ₹80.
       const args = bookingsRepo.extendWithCapacityCheck.mock.calls[0][0];
       expect(args).toMatchObject({
         bookingId: 'booking-1',
         roomTypeId: 'room-1',
-        sellable: 2,
         expectedCheckOutAt: new Date('2026-06-13T18:00:00.000Z'),
         windowStart: new Date('2026-06-13T18:00:00.000Z'),
         newBlockedUntil: new Date('2026-06-13T20:30:00.000Z'),
@@ -570,6 +556,32 @@ describe(AdminBookingsService.name, () => {
       await service.extend('booking-1', 'admin-1', { hours: 4, reasonText });
 
       expect(bookingsRepo.extendWithCapacityCheck.mock.calls[0][0].extension).toMatchObject({ amountPaise: 0, gstPaise: 0 });
+    });
+
+    it('prices against alreadyChargedBase (desk + admin extensions) at the booking snapshot rates', async () => {
+      // 3 h booked at ₹800/h (snapshot); the room is now ₹2,000/h. A desk
+      // extension already took 2 h (₹1,600). 5 h → 7 h: min(7×800, 5,000) − (2,400 + 1,600) = ₹1,000.
+      bookingsRepo.findById.mockResolvedValue(
+        buildBooking({
+          status: BookingStatus.checked_in,
+          durationHours: 5,
+          pricingSnapshot: { hourlyRatePaise: 80000, fulldayRatePaise: 500000 },
+        } as never),
+      );
+      bookingsRepo.findRoomType.mockResolvedValue({ id: 'room-1', count: 2, outOfOrderCount: 0, isPaused: false, hourlyRatePaise: 200000, fulldayRatePaise: 900000 });
+      prisma.bookingExtension.aggregate.mockResolvedValueOnce({ _sum: { amountPaise: 160000 } } as never);
+      const q = await service.extendQuote('booking-1', 2);
+      expect(q).toMatchObject({ amountPaise: 100000, gstPaise: 5000, amountDuePaise: 105000, available: true, capApplied: true });
+    });
+
+    it('quote says unavailable when the next guest needs the room', async () => {
+      bookingsRepo.findById.mockResolvedValue(checkedInBooking);
+      bookingsRepo.findRoomType.mockResolvedValue({ id: 'room-1', count: 1, outOfOrderCount: 0, isPaused: false, hourlyRatePaise: 80000, fulldayRatePaise: 500000 });
+      prisma.booking.findMany.mockResolvedValueOnce([
+        { checkInAt: new Date('2026-06-13T18:30:00.000Z'), checkOutAt: new Date('2026-06-13T21:30:00.000Z'), blockedUntil: new Date('2026-06-13T22:00:00.000Z'), status: 'confirmed' },
+      ] as never);
+      const q = await service.extendQuote('booking-1', 2);
+      expect(q.available).toBe(false);
     });
   });
 

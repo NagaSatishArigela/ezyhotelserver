@@ -39,6 +39,7 @@ import {
 } from './bookings.repository';
 import { peakConcurrent, sellableRooms } from './capacity';
 import { VerifyExtensionDto } from './dto/extend-booking.dto';
+import { alreadyChargedBase, extensionRates } from './extension-pricing';
 import { VerifyPaymentDto } from './dto/verify-payment.dto';
 import { ExtensionQuote, HOURS_PER_DAY, PricingError } from './pricing/pricing';
 import { PricingConfig, PricingService } from './pricing/pricing.service';
@@ -271,7 +272,7 @@ export class PaymentsService {
   async quoteExtension(bookingId: string, guestId: string, hours: number): Promise<ExtensionQuoteView> {
     const { booking, property, roomType } = await this.loadExtendable(bookingId, guestId);
     const cfg = await this.pricing.getConfig();
-    const priced = this.priceExtension(cfg, booking, property, roomType, hours, await this.deskPaidBase(booking.id));
+    const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     const available = await this.isExtensionFree(booking, roomType, priced.newBlockedUntil);
     return this.toQuoteView(booking, priced, available);
   }
@@ -284,7 +285,7 @@ export class PaymentsService {
   async createExtensionOrder(bookingId: string, guestId: string, hours: number) {
     const { booking, property, roomType } = await this.loadExtendable(bookingId, guestId);
     const cfg = await this.pricing.getConfig();
-    const priced = this.priceExtension(cfg, booking, property, roomType, hours, await this.deskPaidBase(booking.id));
+    const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     const available = await this.isExtensionFree(booking, roomType, priced.newBlockedUntil);
     if (!available) {
       throw new ConflictException('The room is not free for those extra hours. Please try fewer hours.');
@@ -396,7 +397,7 @@ export class PaymentsService {
     }
 
     const cfg = await this.pricing.getConfig();
-    const priced = this.priceExtension(cfg, booking, property, roomType, hours, await this.deskPaidBase(booking.id));
+    const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     if (priced.quote.totalPaise !== payment.amountPaise) {
       // TODO(gateway refund): money was captured by the gateway; refund it once a live gateway exists.
       await this.failPayment(payment, 'Extension price changed before payment was verified; refund due');
@@ -448,26 +449,16 @@ export class PaymentsService {
   }
 
   /**
-   * Base (ex-GST) already collected at the hotel desk for extensions of this
-   * booking. Desk money never folds into booking.baseAmountPaise (payouts read
-   * that column), so it has to be added back when pricing a guest extension.
+   * Price for the extra hours: price(new total) − alreadyChargedBase (app +
+   * desk + admin, cap applied), at the booking's snapshot rates.
    */
-  private async deskPaidBase(bookingId: string): Promise<number> {
-    const desk = await this.prisma.bookingExtension.aggregate({
-      where: { bookingId, actor: ExtensionActor.desk },
-      _sum: { amountPaise: true },
-    });
-    return desk._sum.amountPaise ?? 0;
-  }
-
-  /** Price for the extra hours: price(new total) − base already charged (app + desk, cap applied). */
   private priceExtension(
     cfg: PricingConfig,
     booking: Booking,
     property: Property,
     roomType: RoomType,
     hours: number,
-    deskPaidBasePaise = 0,
+    alreadyChargedPaise: number,
   ): PricedExtension {
     const newTotal = booking.durationHours + hours;
     const maxHours = cfg.maxStayDays * HOURS_PER_DAY;
@@ -484,10 +475,10 @@ export class PaymentsService {
     try {
       quote = this.pricing.extensionWith(
         cfg,
-        roomType,
+        extensionRates(booking, roomType),
         booking.durationHours,
         hours,
-        booking.baseAmountPaise + deskPaidBasePaise,
+        alreadyChargedPaise,
         Number(booking.gstRatePct),
         { walkIn: booking.source === BookingSource.walk_in },
       );

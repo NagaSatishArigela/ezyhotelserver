@@ -13,13 +13,18 @@ import {
 import { DOMAIN_EVENTS } from '../../../common/events/domain-events';
 import { TypedEventEmitter } from '../../../common/events/typed-event-emitter.service';
 import {
+  BUSY_TRY_AGAIN_MESSAGE,
   BookingConflictError,
   BookingsRepository,
   SlotUnavailableError,
   StaleBookingError,
+  TransactionBusyError,
+  blockedIntervals,
 } from '../bookings.repository';
+import { PrismaService } from '../../database/prisma.service';
+import { alreadyChargedBase, extensionRates } from '../extension-pricing';
 import { calculateBookingRefund } from '../bookings.service';
-import { sellableRooms } from '../capacity';
+import { peakConcurrent, sellableRooms } from '../capacity';
 import { ExtensionQuote, HOURS_PER_DAY, PricingError } from '../pricing/pricing';
 import { PricingService } from '../pricing/pricing.service';
 import {
@@ -88,6 +93,15 @@ export interface AdminBookingKpis {
   noShowRate: number;
 }
 
+export interface AdminExtensionQuote extends ExtensionQuote {
+  bookingId: string;
+  currentCheckOutAt: string;
+  newCheckOutAt: string;
+  available: boolean;
+  /** What the desk has to collect if the admin applies it (amount + GST). */
+  amountDuePaise: number;
+}
+
 export interface TimelineEntry {
   at: Date;
   label: string;
@@ -138,6 +152,7 @@ export class AdminBookingsService {
     private readonly repo: AdminBookingsRepository,
     private readonly events: TypedEventEmitter,
     private readonly pricing: PricingService,
+    private readonly prisma: PrismaService,
   ) {}
 
   /** GET /admin/bookings (M5 spec §3.1). */
@@ -376,61 +391,50 @@ export class AdminBookingsService {
   }
 
   /**
-   * POST /admin/bookings/:id/extend (M5 spec §3.5, M11). Priced by
-   * PricingService (per-hour with the full-day cap, the booking's GST rate),
-   * capacity re-checked for the added hours under the room-type lock, recorded
-   * as a BookingExtension (actor admin) with the mandatory reason.
+   * POST /admin/bookings/:id/extend/quote — what extending a checked-in stay
+   * by `hours` would cost (priced like every other extension: per-hour with
+   * the full-day cap at the booking's snapshot rates, against
+   * alreadyChargedBase, at the booking's GST rate) and whether a room is free.
+   */
+  async extendQuote(id: string, hours: number): Promise<AdminExtensionQuote> {
+    const booking = await this.findOrThrow(id);
+    const priced = await this.priceAdminExtension(booking, hours);
+    const intervals = await blockedIntervals(
+      this.prisma,
+      booking.roomTypeId,
+      booking.checkOutAt,
+      priced.newBlockedUntil,
+      booking.id,
+    );
+    const available =
+      peakConcurrent(intervals, booking.checkOutAt, priced.newBlockedUntil) < sellableRooms(priced.roomType);
+    return {
+      ...priced.quote,
+      bookingId: booking.id,
+      currentCheckOutAt: booking.checkOutAt.toISOString(),
+      newCheckOutAt: priced.newCheckOutAt.toISOString(),
+      available,
+      amountDuePaise: priced.quote.totalPaise,
+    };
+  }
+
+  /**
+   * POST /admin/bookings/:id/extend `{ hours, reasonText }` (M5 spec §3.5,
+   * M11). Priced like extendQuote, capacity re-checked for the added hours
+   * under the room-type lock, recorded as a BookingExtension (actor admin)
+   * with the mandatory reason.
    *
    * No money is collected here, so nothing is posted to the ledger and the
    * booking's money columns (base / GST / fee / total — what payouts and
-   * refunds read) are left as collected. The priced amount is recorded as DUE:
-   * on the extension row, on `extensionAmountPaise` and in the admin action.
+   * refunds read) are left as collected. The priced amount is DUE: it shows as
+   * `amountDuePaise` on the desk booking views until the desk collects it
+   * (POST /owner/properties/:pid/bookings/:id/collect).
    */
   async extend(id: string, adminId: string, dto: ExtendBookingDto): Promise<Booking> {
     const booking = await this.findOrThrow(id);
-    if (booking.status !== BookingStatus.checked_in) {
-      throw new ConflictException('This booking is not currently checked in.');
-    }
-
-    const hours = this.extensionHours(booking, dto);
-
-    const [property, roomType, cfg] = await Promise.all([
-      this.bookingsRepo.findProperty(booking.propertyId),
-      this.bookingsRepo.findRoomType(booking.roomTypeId),
-      this.pricing.getConfig(),
-    ]);
-    if (!property || !roomType) throw new NotFoundException('Booking not found');
-
+    const hours = dto.hours;
+    const { quote, newCheckOutAt, newBlockedUntil } = await this.priceAdminExtension(booking, hours);
     const newTotal = booking.durationHours + hours;
-    const maxHours = cfg.maxStayDays * HOURS_PER_DAY;
-    if (newTotal > maxHours) {
-      throw new BadRequestException(`The longest stay is ${cfg.maxStayDays} days (${maxHours} hours).`);
-    }
-    if (property.bookingPolicy === BookingPolicy.hourly && newTotal >= HOURS_PER_DAY) {
-      throw new BadRequestException('This property only accepts stays shorter than 24 hours.');
-    }
-    if (property.bookingPolicy === BookingPolicy.fullday && newTotal % HOURS_PER_DAY !== 0) {
-      throw new BadRequestException('This property only accepts whole days (24, 48, 72… hours).');
-    }
-
-    let quote: ExtensionQuote;
-    try {
-      quote = this.pricing.extensionWith(
-        cfg,
-        roomType,
-        booking.durationHours,
-        hours,
-        booking.baseAmountPaise,
-        Number(booking.gstRatePct),
-        { walkIn: booking.source === BookingSource.walk_in },
-      );
-    } catch (err) {
-      if (err instanceof PricingError) throw new BadRequestException(err.message);
-      throw err;
-    }
-
-    const newCheckOutAt = new Date(booking.checkOutAt.getTime() + hours * HOUR_MS);
-    const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
     const amountDuePaise = quote.totalPaise;
     const reasonText = dto.reasonText.trim();
 
@@ -439,7 +443,6 @@ export class AdminBookingsService {
       ({ booking: updated } = await this.bookingsRepo.extendWithCapacityCheck({
         bookingId: booking.id,
         roomTypeId: booking.roomTypeId,
-        sellable: sellableRooms(roomType),
         expectedCheckOutAt: booking.checkOutAt,
         fromStatuses: [BookingStatus.checked_in],
         windowStart: booking.checkOutAt,
@@ -450,6 +453,7 @@ export class AdminBookingsService {
           durationHours: newTotal,
           fullDays: Math.floor(newTotal / HOURS_PER_DAY),
           extraHours: newTotal % HOURS_PER_DAY,
+          bookingType: newTotal >= HOURS_PER_DAY ? BookingType.fullday : BookingType.hourly,
           extensionAmountPaise: (booking.extensionAmountPaise ?? 0) + amountDuePaise,
         },
         extension: {
@@ -462,13 +466,14 @@ export class AdminBookingsService {
           actor: ExtensionActor.admin,
           actorUserId: adminId,
           paymentRef: null,
-          reason: `${reasonText} [amount due ₹${(amountDuePaise / 100).toFixed(2)}, not collected]`,
+          reason: `${reasonText} [amount due ₹${(amountDuePaise / 100).toFixed(2)}, not collected]`.slice(0, 300),
         },
       }));
     } catch (err) {
       if (err instanceof SlotUnavailableError) {
         throw new ConflictException('This extension is not available — the room is booked for that time.');
       }
+      if (err instanceof TransactionBusyError) throw new ConflictException(BUSY_TRY_AGAIN_MESSAGE);
       if (err instanceof StaleBookingError || err instanceof BookingConflictError) {
         throw new ConflictException(
           'This booking was just updated by another request. Please refresh and try again.',
@@ -507,23 +512,49 @@ export class AdminBookingsService {
     return updated;
   }
 
-  /** Whole extra hours from `hours` or `newCheckOutAt`. */
-  private extensionHours(booking: Booking, dto: ExtendBookingDto): number {
-    if (dto.hours != null) return dto.hours;
-    if (!dto.newCheckOutAt) {
-      throw new BadRequestException('Give the extra hours or a new check-out time.');
+  /** Shared by extendQuote and extend: rules + price (no capacity check). */
+  private async priceAdminExtension(booking: Booking, hours: number) {
+    if (booking.status !== BookingStatus.checked_in) {
+      throw new ConflictException('This booking is not currently checked in.');
     }
-    const newCheckOutAt = new Date(dto.newCheckOutAt);
-    if (Number.isNaN(newCheckOutAt.getTime()) || newCheckOutAt <= booking.checkOutAt) {
-      throw new BadRequestException(
-        'newCheckOutAt must be a valid timestamp after the current check-out time.',
+    if (!Number.isInteger(hours) || hours < 1) throw new BadRequestException('Add at least 1 hour.');
+    const [property, roomType, cfg] = await Promise.all([
+      this.bookingsRepo.findProperty(booking.propertyId),
+      this.bookingsRepo.findRoomType(booking.roomTypeId),
+      this.pricing.getConfig(),
+    ]);
+    if (!property || !roomType) throw new NotFoundException('Booking not found');
+
+    const newTotal = booking.durationHours + hours;
+    const maxHours = cfg.maxStayDays * HOURS_PER_DAY;
+    if (newTotal > maxHours) {
+      throw new BadRequestException(`The longest stay is ${cfg.maxStayDays} days (${maxHours} hours).`);
+    }
+    if (property.bookingPolicy === BookingPolicy.hourly && newTotal >= HOURS_PER_DAY) {
+      throw new BadRequestException('This property only accepts stays shorter than 24 hours.');
+    }
+    if (property.bookingPolicy === BookingPolicy.fullday && newTotal % HOURS_PER_DAY !== 0) {
+      throw new BadRequestException('This property only accepts whole days (24, 48, 72… hours).');
+    }
+
+    let quote: ExtensionQuote;
+    try {
+      quote = this.pricing.extensionWith(
+        cfg,
+        extensionRates(booking, roomType),
+        booking.durationHours,
+        hours,
+        await alreadyChargedBase(this.prisma, booking),
+        Number(booking.gstRatePct),
+        { walkIn: booking.source === BookingSource.walk_in },
       );
+    } catch (err) {
+      if (err instanceof PricingError) throw new BadRequestException(err.message);
+      throw err;
     }
-    const diffMs = newCheckOutAt.getTime() - booking.checkOutAt.getTime();
-    if (diffMs % HOUR_MS !== 0) {
-      throw new BadRequestException('Extensions are sold in whole hours: newCheckOutAt must be whole hours later.');
-    }
-    return diffMs / HOUR_MS;
+    const newCheckOutAt = new Date(booking.checkOutAt.getTime() + hours * HOUR_MS);
+    const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
+    return { quote, newCheckOutAt, newBlockedUntil, roomType };
   }
 
   /** POST /admin/bookings/:id/flag (M5 spec §3.5). */
