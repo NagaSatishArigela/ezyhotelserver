@@ -5,7 +5,8 @@
     "noEmit": true,
     "declaration": false,
     "incremental": false,
-    "isolatedModules": true
+    "isolatedModules": true,
+    "allowJs": true
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }

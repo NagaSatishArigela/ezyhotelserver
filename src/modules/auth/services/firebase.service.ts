@@ -1,6 +1,7 @@
 import { Injectable, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import * as admin from 'firebase-admin';
+import { cert, getApps, initializeApp } from 'firebase-admin/app';
+import { DecodedIdToken, getAuth } from 'firebase-admin/auth';
 
 /**
  * Firebase Admin (phone-auth ID tokens). Initialised lazily on first use so a
@@ -25,7 +26,7 @@ export class FirebaseService {
 
   /** True when a Firebase app is ready. Tries once; later calls reuse the result. */
   private ensureApp(): boolean {
-    if (admin.apps.length > 0) return true;
+    if (getApps().length > 0) return true;
     if (this.tried) return false;
     this.tried = true;
 
@@ -55,8 +56,8 @@ export class FirebaseService {
     }
 
     try {
-      admin.initializeApp({
-        credential: admin.credential.cert({
+      initializeApp({
+        credential: cert({
           projectId,
           clientEmail,
           privateKey: privateKey.replace(/\\n/g, '\n'),
@@ -77,7 +78,7 @@ export class FirebaseService {
 
   private static readonly VERIFY_TIMEOUT_MS = 5_000;
 
-  async verifyIdToken(idToken: string): Promise<admin.auth.DecodedIdToken> {
+  async verifyIdToken(idToken: string): Promise<DecodedIdToken> {
     if (!this.ensureApp()) {
       throw new UnauthorizedException('Firebase is not configured');
     }
@@ -87,7 +88,7 @@ export class FirebaseService {
     );
 
     try {
-      return await Promise.race([admin.auth().verifyIdToken(idToken), timeout]);
+      return await Promise.race([getAuth().verifyIdToken(idToken), timeout]);
     } catch (error) {
       if (error instanceof Error && error.message === 'Firebase verification timeout') {
         this.logger.warn({ event: 'firebase.verify_id_token_timeout' });
