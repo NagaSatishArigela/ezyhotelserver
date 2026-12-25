@@ -320,42 +320,6 @@ export class BookingsService {
     return { items, total, page, limit };
   }
 
-  async listPropertyBookings(propertyId: string, page: number, limit: number) {
-    const [items, total] = await this.repo.findManyByProperty(propertyId, (page - 1) * limit, limit);
-    return { items, total, page, limit };
-  }
-
-  /**
-   * Owner dashboard: headline counts + this-week revenue + 5 most-recent
-   * bookings. "Today" is the IST calendar day. With `hideRevenue` (a manager
-   * when managersSeeRevenue is off) money fields come back null.
-   */
-  async getOwnerDashboard(propertyId: string, opts: { hideRevenue?: boolean } = {}) {
-    const now = new Date();
-    const businessDate = istDateString(now);
-    const { start, end } = istDayBounds(businessDate);
-    const todayEnd = new Date(end.getTime() - 1); // repository compares with lte
-    const weekAgo = new Date(now.getTime() - 7 * 24 * HOUR_MS);
-
-    const stats = await this.repo.dashboardStats(propertyId, start, todayEnd, weekAgo, now);
-    const [recent] = await this.repo.findManyByProperty(propertyId, 0, 5);
-    if (!opts.hideRevenue) return { ...stats, businessDate, recent };
-    return {
-      ...stats,
-      revenuePaise: null,
-      businessDate,
-      recent: recent.map((b) => ({
-        ...b,
-        baseAmountPaise: null,
-        gstAmountPaise: null,
-        platformFeePaise: null,
-        totalAmountPaise: null,
-        refundAmountPaise: null,
-        extensionAmountPaise: null,
-      })),
-    };
-  }
-
   // Owner analytics over a look-back window: daily revenue (IST days), mix by
   // type/status/source/length, average stay. Aggregated in-memory (pilot scale).
   async getOwnerAnalytics(propertyId: string, days: number) {

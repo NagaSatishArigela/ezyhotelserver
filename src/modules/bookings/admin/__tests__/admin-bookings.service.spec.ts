@@ -60,7 +60,6 @@ describe(AdminBookingsService.name, () => {
     findRoomType: jest.fn(),
     update: jest.fn(),
     updateIfStatus: jest.fn(),
-    hasOverlap: jest.fn(),
     extendWithCapacityCheck: jest.fn(),
   };
   const prisma = { platformSettings: { upsert: jest.fn() } };

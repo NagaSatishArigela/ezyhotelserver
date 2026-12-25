@@ -129,12 +129,10 @@ describe(BookingsService.name, () => {
     update: jest.fn(),
     updateIfStatus: jest.fn(),
     findManyByGuest: jest.fn(),
-    findManyByProperty: jest.fn(),
     findPendingPaymentTimedOut: jest.fn(),
     findCheckedInPastCheckout: jest.fn(),
     findConfirmedPastNoShowGrace: jest.fn(),
     findForAnalytics: jest.fn(),
-    dashboardStats: jest.fn(),
   };
   const events = {
     emit: jest.fn(),
@@ -1126,28 +1124,6 @@ describe(BookingsService.name, () => {
       expect(lengthBucket(12)).toBe('12–24h');
       expect(lengthBucket(24)).toBe('12–24h');
       expect(lengthBucket(25)).toBe('multi-day');
-    });
-
-    it('uses the IST day for "today" and hides revenue when asked', async () => {
-      jest.useFakeTimers().setSystemTime(new Date('2026-06-10T20:00:00.000Z')); // 01:30 IST on the 11th
-      repo.dashboardStats.mockResolvedValue({ total: 1, today: 1, upcoming: 0, completed: 0, revenuePaise: 5000 });
-      repo.findManyByProperty.mockResolvedValue([[buildBooking()], 1]);
-
-      const visible = await service.getOwnerDashboard('prop-1');
-      expect(repo.dashboardStats).toHaveBeenCalledWith(
-        'prop-1',
-        new Date('2026-06-10T18:30:00.000Z'),
-        new Date('2026-06-11T18:29:59.999Z'),
-        expect.any(Date),
-        expect.any(Date),
-      );
-      expect(visible.revenuePaise).toBe(5000);
-      expect(visible.businessDate).toBe('2026-06-11');
-
-      const hidden = await service.getOwnerDashboard('prop-1', { hideRevenue: true });
-      expect(hidden.revenuePaise).toBeNull();
-      expect(hidden.recent[0].totalAmountPaise).toBeNull();
-      jest.useRealTimers();
     });
   });
 });

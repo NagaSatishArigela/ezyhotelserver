@@ -144,26 +144,6 @@ export class BookingsRepository {
     return `PPH-B-${randomBytes(8).toString('hex').toUpperCase()}`;
   }
 
-  // Used by admin "extend" (M5 spec §3.5): does any other active booking for
-  // this room type overlap the proposed new interval?
-  async hasOverlap(
-    roomTypeId: string,
-    checkInAt: Date,
-    checkOutAt: Date,
-    excludeBookingId: string,
-  ): Promise<boolean> {
-    const count = await this.prisma.booking.count({
-      where: {
-        roomTypeId,
-        id: { not: excludeBookingId },
-        status: { in: ACTIVE_STATUSES },
-        checkInAt: { lt: checkOutAt },
-        blockedUntil: { gt: checkInAt },
-      },
-    });
-    return count > 0;
-  }
-
   findOverlappingForAvailability(roomTypeId: string, dayStart: Date, dayEnd: Date) {
     return this.prisma.booking.findMany({
       where: {
@@ -272,44 +252,6 @@ export class BookingsRepository {
       this.prisma.booking.findMany({ where, orderBy: { createdAt: 'desc' }, skip, take }),
       this.prisma.booking.count({ where }),
     ]);
-  }
-
-  findManyByProperty(propertyId: string, skip: number, take: number): Promise<[Booking[], number]> {
-    const where: Prisma.BookingWhereInput = { propertyId };
-    return this.prisma.$transaction([
-      this.prisma.booking.findMany({ where, orderBy: { createdAt: 'desc' }, skip, take }),
-      this.prisma.booking.count({ where }),
-    ]);
-  }
-
-  // Owner dashboard aggregates for a single property.
-  async dashboardStats(
-    propertyId: string,
-    todayStart: Date,
-    todayEnd: Date,
-    weekAgo: Date,
-    now: Date,
-  ): Promise<{ total: number; today: number; upcoming: number; completed: number; revenuePaise: number }> {
-    const earning: BookingStatus[] = [
-      BookingStatus.confirmed,
-      BookingStatus.checked_in,
-      BookingStatus.completed,
-    ];
-    const [total, today, upcoming, completed, revenue] = await this.prisma.$transaction([
-      this.prisma.booking.count({ where: { propertyId } }),
-      this.prisma.booking.count({
-        where: { propertyId, checkInAt: { gte: todayStart, lte: todayEnd }, status: { in: earning } },
-      }),
-      this.prisma.booking.count({
-        where: { propertyId, checkInAt: { gt: now }, status: BookingStatus.confirmed },
-      }),
-      this.prisma.booking.count({ where: { propertyId, status: BookingStatus.completed } }),
-      this.prisma.booking.aggregate({
-        _sum: { totalAmountPaise: true },
-        where: { propertyId, status: { in: earning }, createdAt: { gte: weekAgo } },
-      }),
-    ]);
-    return { total, today, upcoming, completed, revenuePaise: revenue._sum.totalAmountPaise ?? 0 };
   }
 
   // Minimal projection for owner analytics aggregation (grouped in the service).
