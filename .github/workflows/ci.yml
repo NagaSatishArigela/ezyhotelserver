@@ -74,3 +74,57 @@ jobs:
           sed -i 's|DATABASE_URL=postgresql://postgres:password@localhost:5433/ezyhotels|DATABASE_URL=postgresql://postgres:password@localhost:5433/ezyhotels_test|' .env.test
       - run: npm run prisma:migrate:test
       - run: npm run test:e2e
+
+  container-start:
+    name: Image applies migrations and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: ezyhotels_start_check
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ezyhotels_start_check"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image
+        run: docker build -t ezyhotels-api:ci .
+      # Throwaway configuration from the public template; NODE_ENV=test so no
+      # production secret is needed. The database starts empty.
+      - name: Start the image on an empty database
+        run: |
+          cp .env.example ci.env
+          sed -i 's/^NODE_ENV=.*/NODE_ENV=test/' ci.env
+          sed -i 's|^DATABASE_URL=.*|DATABASE_URL=postgresql://postgres:password@localhost:5433/ezyhotels_start_check|' ci.env
+          sed -i 's|^REDIS_URL=.*|REDIS_URL=redis://localhost:6379|' ci.env
+          docker run -d --name api --network host --env-file ci.env ezyhotels-api:ci
+          for i in $(seq 1 60); do
+            if docker logs api 2>&1 | grep -q 'Nest application successfully started'; then break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' api)" != "true" ]; then break; fi
+            sleep 2
+          done
+          docker logs api 2>&1 | tail -40
+          docker logs api 2>&1 | grep -q 'All migrations have been successfully applied'
+          docker logs api 2>&1 | grep -q 'Nest application successfully started'
+      - name: A restart finds nothing pending
+        run: |
+          docker restart api
+          sleep 15
+          docker logs --since 20s api 2>&1 | grep -q 'No pending migrations to apply'
