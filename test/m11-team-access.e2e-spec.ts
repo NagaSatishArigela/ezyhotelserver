@@ -91,14 +91,19 @@ describe('M11 team invites and manager access (e2e)', () => {
 
       const mine = await f.http().get('/me/properties').set('Authorization', `Bearer ${managerToken}`).expect(200);
       expect(mine.body).toEqual([
-        expect.objectContaining({ id: property.id, name: 'Beach Road Inn', role: PropertyRole.MANAGER, status: 'approved', isActive: true }),
+        expect.objectContaining({
+          id: property.id, propertyId: property.id, name: 'Beach Road Inn', role: PropertyRole.MANAGER,
+          status: 'approved', isActive: true, isApplicant: false,
+          // develop's hotel permissions for a manager (default role).
+          permissions: expect.arrayContaining(['view_bookings', 'check_in_out']),
+        }),
       ]);
 
       // The manager can open the desk with the real login token.
       await f.http().get(`/owner/properties/${property.id}/desk/today`).set('Authorization', `Bearer ${managerToken}`).expect(200);
 
       const ownerMine = await f.http().get('/me/properties').set('Authorization', `Bearer ${ownerToken}`).expect(200);
-      expect(ownerMine.body).toEqual([expect.objectContaining({ id: property.id, role: PropertyRole.OWNER })]);
+      expect(ownerMine.body).toEqual([expect.objectContaining({ id: property.id, role: PropertyRole.OWNER, isApplicant: true, permissions: expect.arrayContaining(['manage_settings']) })]);
 
       const teamAfter = await f.http().get(`/owner/properties/${property.id}/team`).set('Authorization', `Bearer ${ownerToken}`).expect(200);
       expect(teamAfter.body.members.map((m: { role: string }) => m.role).sort()).toEqual(['MANAGER', 'OWNER']);
@@ -147,7 +152,7 @@ describe('M11 team invites and manager access (e2e)', () => {
       expect(Object.keys(accepted.body).sort()).toEqual(['property']);
       expect(Object.keys(accepted.body.property).sort()).toEqual(['city', 'id', 'isActive', 'name', 'role', 'status', 'submissionRef']);
       const mine = await f.http().get('/me/properties').set('Authorization', `Bearer ${await f.tokenFor(staffUser)}`).expect(200);
-      expect(mine.body).toContainEqual(accepted.body.property);
+      expect(mine.body).toContainEqual(expect.objectContaining(accepted.body.property));
 
       const second = await invite(property, ownerToken, randomPhone());
       const revoked = await f.http().delete(`/owner/properties/${property.id}/team/invites/${second.invite.id}`).set('Authorization', `Bearer ${ownerToken}`).expect(200);

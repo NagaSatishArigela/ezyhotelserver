@@ -28,14 +28,6 @@ export class MeController {
     return this.authService.getProfile(request.user as JwtPayload);
   }
 
-  @ApiOperation({ summary: 'Every property the user can work on, with their role there' })
-  @ApiOkResponse({ description: '[{ id, name, city, status, role, submissionRef, isActive }]' })
-  @ApiUnauthorizedResponse({ description: 'Missing or invalid access token' })
-  @Get('me/properties')
-  properties(@Req() request: MeRequest) {
-    return this.authService.listMyProperties(request.user as JwtPayload);
-  }
-
   @ApiOperation({ summary: 'Get current user capabilities for onboarding and admin flows' })
   @ApiOkResponse({ description: 'User capabilities returned' })
   @ApiUnauthorizedResponse({ description: 'Missing or invalid access token' })
@@ -52,9 +44,36 @@ export class MeController {
     return this.authService.getOnboarding(request.user as JwtPayload);
   }
 
+  /**
+   * Every property the user can work on. One list serves both portal
+   * versions: the M11 fields (id, city, role, submissionRef) and develop's
+   * hotel-access fields (propertyId, isApplicant, roleName, permissions).
+   * `role` is OWNER for the applicant even before approval (the wizard needs
+   * it); what they may do is always `permissions`, empty until approved.
+   */
+  @ApiOperation({ summary: 'Every property the user can work on, with their role and permissions there' })
+  @ApiOkResponse({ description: '[{ id, propertyId, name, city, status, role, roleName, submissionRef, isActive, isApplicant, permissions }]' })
+  @ApiUnauthorizedResponse({ description: 'Missing or invalid access token' })
   @SkipThrottle({ upload: true })
   @Get('me/properties')
-  memberships(@Req() request: MeRequest) { return this.access.memberships(request.user!.id); }
+  async properties(@Req() request: MeRequest) {
+    const user = request.user as JwtPayload;
+    const [rows, memberships] = await Promise.all([
+      this.authService.listMyProperties(user),
+      this.access.memberships(user.id),
+    ]);
+    const byId = new Map(memberships.map((m) => [m.propertyId, m]));
+    return rows.map((row) => {
+      const m = byId.get(row.id);
+      return {
+        ...row,
+        propertyId: row.id,
+        isApplicant: m?.isApplicant ?? false,
+        roleName: m?.roleName ?? row.role,
+        permissions: m?.permissions ?? [],
+      };
+    });
+  }
 
   @ApiOperation({ summary: "Get the owner's most recent property status (for portal routing)" })
   @ApiOkResponse({ description: 'Property status or nulls if owner has no property yet' })
