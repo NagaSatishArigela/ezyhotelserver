@@ -10,6 +10,15 @@ import { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { Observable, tap } from 'rxjs';
 
+/**
+ * Path as logged: signed upload links carry a bearer-like token in the path
+ * (/uploads/put/<token>); anyone reading the logs could replay it within its
+ * 10 minutes, so it is redacted (security review L7).
+ */
+export function loggablePath(path: string): string {
+  return path.replace(/^(\/uploads\/put\/)[^/]+/i, '$1[redacted]');
+}
+
 @Injectable()
 export class RequestLoggingInterceptor implements NestInterceptor {
   private readonly logger = new Logger(RequestLoggingInterceptor.name);
@@ -57,7 +66,7 @@ export class RequestLoggingInterceptor implements NestInterceptor {
     const payload = {
       requestId,
       method: request.method,
-      path: request.path,
+      path: loggablePath(request.path),
       statusCode,
       durationMs,
       ip: request.ip,

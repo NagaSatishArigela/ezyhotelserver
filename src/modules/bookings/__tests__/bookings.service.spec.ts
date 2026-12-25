@@ -130,7 +130,6 @@ describe(BookingsService.name, () => {
     findRoomType: jest.fn(),
     findById: jest.fn(),
     generateBookingRef: jest.fn(),
-    findOverlappingForAvailability: jest.fn(),
     createWithOverlapCheck: jest.fn(),
     update: jest.fn(),
     updateIfStatus: jest.fn(),
@@ -195,6 +194,8 @@ describe(BookingsService.name, () => {
   });
 
   describe('getAvailability', () => {
+    beforeEach(() => repo.findProperty.mockResolvedValue(buildProperty()));
+
     it('throws NotFoundException for unknown room type', async () => {
       repo.findRoomType.mockResolvedValue(null);
       await expect(service.getAvailability('prop-1', 'room-1', '2026-06-15')).rejects.toThrow(
@@ -209,37 +210,32 @@ describe(BookingsService.name, () => {
       );
     });
 
-    it('returns rooms and blocked intervals for the IST day', async () => {
+    it('returns free-room counts per IST hour, never the booked intervals (L9)', async () => {
       repo.findRoomType.mockResolvedValue(buildRoomType({ outOfOrderCount: 1 }));
-      repo.findOverlappingForAvailability.mockResolvedValue([
+      prisma.booking.findMany.mockResolvedValueOnce([
         {
           checkInAt: new Date('2026-06-15T10:00:00.000Z'),
           checkOutAt: new Date('2026-06-15T13:00:00.000Z'),
           blockedUntil: new Date('2026-06-15T13:30:00.000Z'),
+          status: 'confirmed',
         },
       ]);
 
       const result = await service.getAvailability('prop-1', 'room-1', '2026-06-15');
 
-      // IST day 2026-06-15 = [2026-06-14T18:30Z, 2026-06-15T18:30Z)
-      expect(repo.findOverlappingForAvailability).toHaveBeenCalledWith(
-        'room-1',
-        new Date('2026-06-14T18:30:00.000Z'),
-        new Date('2026-06-15T18:30:00.000Z'),
-      );
-      expect(result).toEqual({
-        roomTypeId: 'room-1',
-        date: '2026-06-15',
-        totalRooms: 2,
-        sellableRooms: 1,
-        bookedIntervals: [
-          {
-            checkInAt: new Date('2026-06-15T10:00:00.000Z'),
-            checkOutAt: new Date('2026-06-15T13:00:00.000Z'),
-            blockedUntil: new Date('2026-06-15T13:30:00.000Z'),
-          },
-        ],
-      });
+      expect(result).toMatchObject({ roomTypeId: 'room-1', date: '2026-06-15', totalRooms: 2, sellableRooms: 1 });
+      expect(result).not.toHaveProperty('bookedIntervals');
+      // IST day 2026-06-15 = [2026-06-14T18:30Z, 2026-06-15T18:30Z): 24 hours.
+      expect(result.hours).toHaveLength(24);
+      expect(result.hours[0]).toEqual({ at: '2026-06-14T18:30:00.000Z', free: 1 });
+      // 16:00–17:00 IST (10:30–11:30Z) is inside the stay; 21:00 IST (15:30Z) is free again.
+      expect(result.hours.find((h) => h.at === '2026-06-15T10:30:00.000Z')).toEqual({ at: '2026-06-15T10:30:00.000Z', free: 0 });
+      expect(result.hours.find((h) => h.at === '2026-06-15T15:30:00.000Z')).toEqual({ at: '2026-06-15T15:30:00.000Z', free: 1 });
+    });
+
+    it('404 for a property that is not approved and live', async () => {
+      repo.findProperty.mockResolvedValueOnce(buildProperty({ status: 'pending_review' }));
+      await expect(service.getAvailability('prop-1', 'room-1', '2026-06-15')).rejects.toThrow(NotFoundException);
     });
 
     it('rejects a date that is not YYYY-MM-DD', async () => {

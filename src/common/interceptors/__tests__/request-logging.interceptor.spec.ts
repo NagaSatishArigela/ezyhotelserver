@@ -1,9 +1,9 @@
 import { CallHandler, ConflictException, ExecutionContext, Logger } from '@nestjs/common';
 import { lastValueFrom, of, throwError } from 'rxjs';
-import { RequestLoggingInterceptor } from '../request-logging.interceptor';
+import { RequestLoggingInterceptor, loggablePath } from '../request-logging.interceptor';
 
-function context(): ExecutionContext {
-  const req = { headers: {}, method: 'POST', path: '/bookings', ip: '127.0.0.1', get: () => undefined };
+function context(path = '/bookings'): ExecutionContext {
+  const req = { headers: {}, method: 'POST', path, ip: '127.0.0.1', get: () => undefined };
   const res = { statusCode: 201, setHeader: jest.fn() };
   return { switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }) } as unknown as ExecutionContext;
 }
@@ -39,5 +39,13 @@ describe('RequestLoggingInterceptor', () => {
     const next: CallHandler = { handle: () => of({ ok: true }) };
     await lastValueFrom(interceptor.intercept(context(), next));
     expect(log).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 201 }));
+  });
+
+  it('never logs the signed upload token (L7)', async () => {
+    const next: CallHandler = { handle: () => of({ ok: true }) };
+    await lastValueFrom(interceptor.intercept(context('/uploads/put/eyJrZXkiOiJzZWNyZXQifQ.abc123'), next));
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ path: '/uploads/put/[redacted]' }));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('abc123');
+    expect(loggablePath('/uploads/documents/p/f.pdf')).toBe('/uploads/documents/p/f.pdf');
   });
 });

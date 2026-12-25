@@ -197,18 +197,6 @@ export class BookingsRepository {
     return `PPH-B-${randomBytes(8).toString('hex').toUpperCase()}`;
   }
 
-  findOverlappingForAvailability(roomTypeId: string, dayStart: Date, dayEnd: Date) {
-    return this.prisma.booking.findMany({
-      where: {
-        roomTypeId,
-        status: { in: ACTIVE_STATUSES },
-        checkInAt: { lt: dayEnd },
-        blockedUntil: { gt: dayStart },
-      },
-      select: { checkInAt: true, checkOutAt: true, blockedUntil: true },
-    });
-  }
-
   /**
    * Insert a booking if a room of its type is free for [checkInAt, blockedUntil)
    * (plan §3.1–3.3): take the room-type lock FIRST, then re-read the room type

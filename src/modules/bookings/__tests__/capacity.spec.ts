@@ -56,6 +56,30 @@ describe('longestStayFrom', () => {
     expect(longestStayFrom(blockedAtNoon, 1, at('08:00'), 30, 10)).toBe(3);
   });
 
+  it('binary search matches the linear scan on random layouts', () => {
+    const linear = (ivs: Interval[], rooms: number, start: Date, buf: number, max: number) => {
+      let best = 0;
+      for (let h = 1; h <= max; h += 1) {
+        if (peakConcurrent(ivs, start, new Date(start.getTime() + h * 3_600_000 + buf * 60_000)) >= rooms) break;
+        best = h;
+      }
+      return best;
+    };
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const base = at('00:00').getTime();
+    for (let run = 0; run < 200; run += 1) {
+      const ivs: Interval[] = Array.from({ length: Math.floor(rnd() * 6) }, () => {
+        const s = base + Math.floor(rnd() * 200) * 1_800_000;
+        return { start: new Date(s), end: new Date(s + (1 + Math.floor(rnd() * 20)) * 1_800_000) };
+      });
+      const rooms = 1 + Math.floor(rnd() * 3);
+      const start = new Date(base + Math.floor(rnd() * 100) * 1_800_000);
+      const max = 1 + Math.floor(rnd() * 168);
+      expect(longestStayFrom(ivs, rooms, start, 30, max)).toBe(linear(ivs, rooms, start, 30, max));
+    }
+  });
+
   it('is capped at maxHours and 0 when nothing fits', () => {
     expect(longestStayFrom([], 1, at('08:00'), 30, 12)).toBe(12);
     expect(longestStayFrom(blockedAtNoon, 1, at('12:30'), 0, 10)).toBe(0);

@@ -591,7 +591,14 @@ describe('Bookings (e2e)', () => {
         .expect(200);
 
       expect(res.body.totalRooms).toBe(2);
-      expect(res.body.bookedIntervals).toHaveLength(1);
+      // Counts only (L9): no booked intervals of other guests.
+      expect(res.body.bookedIntervals).toBeUndefined();
+      expect(res.body.hours).toHaveLength(24);
+      const hourOfStay = res.body.hours.find((h: { at: string }) => {
+        const at = new Date(h.at).getTime();
+        return at <= checkInAt.getTime() && checkInAt.getTime() < at + 60 * 60 * 1000;
+      });
+      expect(hourOfStay?.free).toBe(1);
     });
   });
 

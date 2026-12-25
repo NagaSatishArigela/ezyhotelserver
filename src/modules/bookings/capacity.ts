@@ -65,6 +65,11 @@ export function sellableRooms(rt: { count: number; outOfOrderCount?: number | nu
  * Longest stay (whole hours, ≤ maxHours) that fits from `start`, given the
  * other blocked intervals, the room count and the cleaning buffer. Returns 0
  * when even 1 hour does not fit.
+ *
+ * The peak in [start, start + h + buffer) never shrinks as h grows, so "fits"
+ * is monotone in h: binary search (≈ log2(168) = 8 peak computations per
+ * start time instead of up to 168 — the public availability grid asks for up
+ * to 48 start times).
  */
 export function longestStayFrom(
   intervals: Interval[],
@@ -73,13 +78,17 @@ export function longestStayFrom(
   bufferMinutes: number,
   maxHours: number,
 ): number {
-  if (rooms <= 0) return 0;
-  let best = 0;
-  // Peak only grows with the window, so stop at the first length that fails.
-  for (let h = 1; h <= maxHours; h += 1) {
-    const end = new Date(start.getTime() + h * 3_600_000 + bufferMinutes * 60_000);
-    if (peakConcurrent(intervals, start, end) >= rooms) break;
-    best = h;
+  if (rooms <= 0 || maxHours < 1) return 0;
+  const fits = (h: number) =>
+    peakConcurrent(intervals, start, new Date(start.getTime() + h * 3_600_000 + bufferMinutes * 60_000)) < rooms;
+  let lo = 0; // fits (0 h trivially)
+  let hi = Math.floor(maxHours);
+  if (fits(hi)) return hi;
+  // Invariant: lo fits, hi does not.
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid;
   }
-  return best;
+  return lo;
 }

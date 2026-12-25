@@ -41,7 +41,7 @@ import {
   TransactionBusyError,
   blockedIntervals,
 } from './bookings.repository';
-import { sellableRooms } from './capacity';
+import { peakConcurrent, sellableRooms } from './capacity';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInDto } from './dto/check-in.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
@@ -126,26 +126,39 @@ export class BookingsService {
     private readonly ledger: LedgerService,
   ) {}
 
-  /** Legacy availability: blocked intervals of a room type over an IST day. */
+  /**
+   * Legacy availability (GET /properties/:id/availability), public. Only for
+   * approved, active properties, and only counts (security review L9): rooms
+   * free in each IST hour of the day — never the booked intervals, which
+   * revealed when other guests arrive and leave.
+   */
   async getAvailability(propertyId: string, roomTypeId: string, date: string) {
+    const property = await this.repo.findProperty(propertyId);
+    if (!property || property.status !== PropertyStatus.approved || !property.isActive) {
+      throw new NotFoundException('Property not found');
+    }
     const roomType = await this.repo.findRoomType(roomTypeId);
     if (!roomType || roomType.propertyId !== propertyId) {
       throw new NotFoundException('Room type not found for this property');
     }
 
     const { start, end } = this.istBoundsOrThrow(date);
-    const bookings = await this.repo.findOverlappingForAvailability(roomTypeId, start, end);
+    const intervals = await blockedIntervals(this.prisma, roomTypeId, start, end);
+    const sellable = sellableRooms(roomType);
+    const hours: Array<{ at: string; free: number }> = [];
+    for (let t = start.getTime(); t < end.getTime(); t += HOUR_MS) {
+      const s = new Date(t);
+      const e = new Date(t + HOUR_MS);
+      hours.push({ at: s.toISOString(), free: Math.max(0, sellable - peakConcurrent(intervals, s, e)) });
+    }
 
     return {
       roomTypeId,
       date,
       totalRooms: roomType.count,
-      sellableRooms: sellableRooms(roomType),
-      bookedIntervals: bookings.map((b) => ({
-        checkInAt: b.checkInAt,
-        checkOutAt: b.checkOutAt,
-        blockedUntil: b.blockedUntil,
-      })),
+      sellableRooms: sellable,
+      /** Rooms free in each IST hour [at, at + 1 h) — the lowest count during that hour. */
+      hours,
     };
   }
 
