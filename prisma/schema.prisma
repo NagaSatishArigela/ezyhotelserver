@@ -638,6 +638,11 @@ model Booking {
   @@index([roomTypeId, status, checkInAt, blockedUntil]) // M11 capacity sweep
   @@index([propertyId, guestPhone])
   @@index([propertyId, source])
+  @@index([propertyId, checkedInAt]) // M11b: day close, guest register
+  @@index([propertyId, status, checkOutAt]) // M11b: overdue / departures
+  // M11b: partial unique index bookings_property_in_house_room_key on
+  // (property_id, lower(room_number)) WHERE status = 'checked_in' exists only
+  // in migration 20261225010000_m11b_review_fixes (not expressible here).
   @@index([qrCode])
   @@index([guestId])
   @@index([ownerId])

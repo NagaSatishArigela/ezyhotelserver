@@ -245,7 +245,7 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
       const { property, room, guestToken } = await world();
       const date = istDatePlus(1);
       await book(guestToken, property, room, istAt(date, 10), 3).expect(201);
-      expect(errMsg(await book(guestToken, property, room, istAt(date, 13), 3).expect(409))).toMatch(/just booked/);
+      expect(errMsg(await book(guestToken, property, room, istAt(date, 13), 3).expect(409))).toMatch(/No rooms of this type are free at that time/);
       const next = await book(guestToken, property, room, istAt(date, 13, 30), 3).expect(201);
       expect(new Date(next.body.blockedUntil).getTime()).toBe(istAt(date, 17).getTime());
       // A 15-min buffer set by the owner applies to new bookings.
@@ -288,7 +288,7 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
       const codes = results.map((r) => r.status).sort();
       expect(codes.filter((c) => c === 201)).toHaveLength(1);
       expect(codes.filter((c) => c === 409)).toHaveLength(19);
-      for (const r of results.filter((x) => x.status === 409)) expect(errMsg(r)).toMatch(/just booked/);
+      for (const r of results.filter((x) => x.status === 409)) expect(errMsg(r)).toMatch(/No rooms of this type are free at that time/);
       const active = await f.prisma.booking.count({ where: { roomTypeId: room.id, status: BookingStatus.pending_payment } });
       expect(active).toBe(1);
     });

@@ -12,7 +12,13 @@ import {
   RoomTypeCategory,
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../../common/events/domain-events';
-import { BookingConflictError, BookingsRepository, SlotUnavailableError } from '../bookings.repository';
+import {
+  BookingConflictError,
+  BookingsRepository,
+  RoomTypeNotOnSaleError,
+  SlotUnavailableError,
+  TransactionBusyError,
+} from '../bookings.repository';
 import { BookingsService, calculateBookingRefund, lengthBucket } from '../bookings.service';
 import { PricingService } from '../pricing/pricing.service';
 
@@ -317,7 +323,6 @@ describe(BookingsService.name, () => {
       expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
         expect.objectContaining({ durationHours: 3 }),
         'room-1',
-        2,
         expect.any(Date),
         expect.any(Date),
       );
@@ -330,7 +335,6 @@ describe(BookingsService.name, () => {
       expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
         expect.objectContaining({ durationHours: 1, baseAmountPaise: 80000 }),
         'room-1',
-        2,
         expect.any(Date),
         expect.any(Date),
       );
@@ -388,14 +392,15 @@ describe(BookingsService.name, () => {
       expect(repo.createWithOverlapCheck).not.toHaveBeenCalled();
     });
 
-    it('passes the sellable count (count − out of order) to the capacity check', async () => {
+    it('refuses up front when nothing of the type is on sale; otherwise the sellable count is re-read in the lock', async () => {
+      repo.findRoomType.mockResolvedValueOnce(buildRoomType({ count: 1, outOfOrderCount: 1 }));
+      await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(/can be booked right now/);
       repo.findRoomType.mockResolvedValue(buildRoomType({ count: 3, outOfOrderCount: 1 }));
       repo.createWithOverlapCheck.mockResolvedValue(buildBooking());
       await service.createBooking('guest-1', baseDto);
       expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
         expect.anything(),
         'room-1',
-        2,
         expect.any(Date),
         expect.any(Date),
       );
@@ -411,7 +416,6 @@ describe(BookingsService.name, () => {
           pricingSnapshot: expect.objectContaining({ capApplied: true, hours: 10 }),
         }),
         'room-1',
-        2,
         expect.any(Date),
         expect.any(Date),
       );
@@ -429,7 +433,6 @@ describe(BookingsService.name, () => {
           extraHours: 2,
         }),
         'room-1',
-        2,
         new Date('2026-06-15T10:00:00.000Z'),
         new Date('2026-06-16T12:30:00.000Z'),
       );
@@ -442,7 +445,6 @@ describe(BookingsService.name, () => {
       expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
         expect.objectContaining({ baseAmountPaise: 600000, gstRatePct: 18, gstAmountPaise: 108000 }),
         'room-1',
-        2,
         expect.any(Date),
         expect.any(Date),
       );
@@ -487,7 +489,6 @@ describe(BookingsService.name, () => {
           pricingSnapshot: expect.objectContaining({ model: 'capped_hourly_v1', gstBasis: 'room_day_price' }),
         }),
         'room-1',
-        2,
         new Date('2026-06-15T10:00:00.000Z'),
         new Date('2026-06-15T13:30:00.000Z'),
       );
@@ -505,7 +506,6 @@ describe(BookingsService.name, () => {
           bookingType: BookingType.fullday,
         }),
         'room-1',
-        2,
         new Date('2026-06-15T10:00:00.000Z'),
         new Date('2026-06-16T10:30:00.000Z'),
       );
@@ -517,7 +517,6 @@ describe(BookingsService.name, () => {
       expect(repo.createWithOverlapCheck).toHaveBeenCalledWith(
         expect.objectContaining({ bookingType: BookingType.fullday, fullDays: 2, baseAmountPaise: 1000000 }),
         'room-1',
-        2,
         expect.any(Date),
         expect.any(Date),
       );
@@ -531,8 +530,15 @@ describe(BookingsService.name, () => {
     it('returns the same 409 when the serializable transaction keeps conflicting', async () => {
       repo.createWithOverlapCheck.mockRejectedValue(new BookingConflictError());
       await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(
-        'This slot was just booked. Please choose another time.',
+        'No rooms of this type are free at that time. Please pick another time.',
       );
+    });
+
+    it('maps a full room type (not on sale inside the lock) and a busy transaction to plain 409s', async () => {
+      repo.createWithOverlapCheck.mockRejectedValue(new RoomTypeNotOnSaleError());
+      await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(/can be booked right now/);
+      repo.createWithOverlapCheck.mockRejectedValue(new TransactionBusyError());
+      await expect(service.createBooking('guest-1', baseDto)).rejects.toThrow(/busy right now/);
     });
 
     it('emits booking.created on success', async () => {

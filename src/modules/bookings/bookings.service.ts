@@ -30,10 +30,13 @@ import {
   stayLimits,
 } from './availability-slots';
 import {
+  BUSY_TRY_AGAIN_MESSAGE,
   BookingConflictError,
   BookingsRepository,
+  RoomTypeNotOnSaleError,
   SHORT_NO_SHOW_HOURS,
   SlotUnavailableError,
+  TransactionBusyError,
   blockedIntervals,
 } from './bookings.repository';
 import { sellableRooms } from './capacity';
@@ -65,7 +68,11 @@ export const DESK_CHECK_OUT_MESSAGE = 'Check-out happens at the hotel desk.';
 /** Caller of a desk action on the legacy guest routes. */
 export type DeskUser = { id: string; globalRole: GlobalRole };
 
-export const JUST_BOOKED_MESSAGE = 'This slot was just booked. Please choose another time.';
+/** 409 when a room type is full for the asked window (also when two guests race for the last room). */
+export const ROOM_TYPE_FULL_MESSAGE = 'No rooms of this type are free at that time. Please pick another time.';
+/** @deprecated Same text as ROOM_TYPE_FULL_MESSAGE (kept for old imports). */
+export const JUST_BOOKED_MESSAGE = ROOM_TYPE_FULL_MESSAGE;
+const NOT_ON_SALE_MESSAGE = 'No rooms of this type can be booked right now. Please choose another room.';
 
 /** Minutes after check-in before a confirmed booking becomes a no-show. */
 export function noShowGraceMinutes(durationHours: number): number {
@@ -240,10 +247,8 @@ export class BookingsService {
 
     const checkOutAt = new Date(checkInAt.getTime() + durationHours * HOUR_MS);
     const blockedUntil = new Date(checkOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
-    const sellable = sellableRooms(roomType);
-    if (sellable <= 0) {
-      throw new ConflictException('No rooms of this type can be booked right now. Please choose another room.');
-    }
+    // Fast path only: the room type is re-read inside the room-type lock.
+    if (sellableRooms(roomType) <= 0) throw new ConflictException(NOT_ON_SALE_MESSAGE);
 
     const bookingRef = await this.repo.generateBookingRef();
 
@@ -276,14 +281,16 @@ export class BookingsService {
           totalAmountPaise: q.totalPaise,
         },
         roomType.id,
-        sellable,
         checkInAt,
         blockedUntil,
       );
     } catch (err) {
+      // Full and lost-the-race read the same to the guest.
       if (err instanceof SlotUnavailableError || err instanceof BookingConflictError) {
-        throw new ConflictException(JUST_BOOKED_MESSAGE);
+        throw new ConflictException(ROOM_TYPE_FULL_MESSAGE);
       }
+      if (err instanceof RoomTypeNotOnSaleError) throw new ConflictException(NOT_ON_SALE_MESSAGE);
+      if (err instanceof TransactionBusyError) throw new ConflictException(BUSY_TRY_AGAIN_MESSAGE);
       throw err;
     }
 

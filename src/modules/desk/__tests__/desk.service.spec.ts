@@ -256,6 +256,21 @@ describe('DeskActionsService.checkIn', () => {
     expect(clashQuery).toMatchObject({ propertyId: PROP, status: 'checked_in', roomNumber: { equals: '104', mode: 'insensitive' } });
   });
 
+  it('takes the room-type lock, then the room-number lock, before reading; maps the backstop index to the room 409', async () => {
+    const { actions, prisma } = setup();
+    await actions.checkIn(PROP, BK, checkInDto(), manager);
+    const lockKeys = prisma.$executeRaw.mock.calls.map((c: any[]) => c.slice(1).join('|'));
+    expect(lockKeys[0]).toBe(RT);
+    expect(lockKeys[1]).toBe(`rooms:${PROP}`);
+    expect(prisma.$transaction.mock.calls[0][1]).toMatchObject({ isolationLevel: 'ReadCommitted', timeout: 10_000, maxWait: 5_000 });
+
+    const s2 = setup();
+    s2.prisma.booking.updateMany.mockRejectedValue(
+      Object.assign(new Error('Unique constraint failed'), { code: 'P2002', meta: { target: 'bookings_property_in_house_room_key' } }),
+    );
+    await expect(s2.actions.checkIn(PROP, BK, checkInDto(), manager)).rejects.toThrow('Room 104 is occupied by another guest. Pick another room.');
+  });
+
   it('wrong or used QR is refused', async () => {
     const { actions } = setup();
     await expect(actions.checkIn(PROP, BK, checkInDto({ qrCode: 'other' }), manager)).rejects.toThrow('This QR does not match this booking.');

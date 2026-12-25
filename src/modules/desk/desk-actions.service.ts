@@ -30,11 +30,13 @@ import { PrismaService } from '../database/prisma.service';
 import { LedgerLeg, LedgerService } from '../finance/ledger.service';
 import {
   ACTIVE_STATUSES,
+  BUSY_TRY_AGAIN_MESSAGE,
   BookingConflictError,
   BookingsRepository,
+  TransactionBusyError,
   blockedIntervals,
   lockRoomType,
-  withSerializableRetry,
+  withLockedTransaction,
 } from '../bookings/bookings.repository';
 import { longestStayFrom, peakConcurrent, sellableRooms } from '../bookings/capacity';
 import { PricingError, Quote } from '../bookings/pricing/pricing';
@@ -105,6 +107,17 @@ function methodLabel(m: DeskPaymentMethod): string {
 }
 
 /**
+ * Unique violation of the partial index bookings_property_in_house_room_key
+ * (one in-house guest per room number per property, migration m11b).
+ */
+export function isInHouseRoomClash(err: unknown): boolean {
+  const e = err as { code?: string; meta?: unknown; message?: string } | null;
+  if (e?.code !== 'P2002') return false;
+  const text = `${JSON.stringify(e.meta ?? {})} ${e.message ?? ''}`;
+  return /in_house_room|room_number/i.test(text);
+}
+
+/**
  * State-changing front-desk actions (M11 contract, "Owner / desk endpoints").
  * Each action re-reads the booking scoped to the route's property, changes it
  * with a status-guarded update and writes one BookingActivity row in the same
@@ -159,9 +172,12 @@ export class DeskActionsService {
     const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
     const maxGuests = maxGuestsAtCheckIn(booking.guestCount, rt.maxOccupancy);
 
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const room = trimRoomNumber(dto.roomNumber);
+    // Same lock order as walk-ins (room type, then the property's room
+    // numbers) so the two can never deadlock; reads only after the locks.
+    const updated = await this.locked(async (tx) => {
+      await lockRoomType(tx, booking.roomTypeId);
       await this.repo.lockRoomNumbers(tx, propertyId);
-      const room = trimRoomNumber(dto.roomNumber);
       const roomTakenBy = room ? await this.repo.roomTakenBy(tx, propertyId, room, booking.id) : null;
       const v = validateGuestDetails(dto, { requireGuestId: property.requireGuestId, maxGuests, roomTakenBy });
       if ('error' in v) {
@@ -186,7 +202,7 @@ export class DeskActionsService {
       if (res.count === 0) throw new ConflictException(REFRESH_MESSAGE);
       await this.repo.activity(tx, booking, actor, 'checked_in', checkInHistory(d));
       return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
-    });
+    }, room);
 
     if (updated.guestId) {
       this.events.emit(DOMAIN_EVENTS.BOOKING_CHECKED_IN, {
@@ -293,7 +309,7 @@ export class DeskActionsService {
     const rt = await this.repo.roomTypeOrThrow(propertyId, booking.roomTypeId);
     const typeName = roomTypeName(rt.type);
 
-    const updated = await this.serializable(async (tx) => {
+    const updated = await this.locked(async (tx) => {
       await lockRoomType(tx, rt.id);
       const fresh = await tx.roomType.findUnique({ where: { id: rt.id } });
       const sellable = sellableRooms(fresh ?? rt);
@@ -546,7 +562,7 @@ export class DeskActionsService {
     const newBlockedUntil = new Date(newCheckOutAt.getTime() + property.cleaningBufferMinutes * MINUTE_MS);
     const reference = (dto.payment?.reference ?? '').trim() || null;
 
-    const result = await this.serializable(async (tx) => {
+    const result = await this.locked(async (tx) => {
       await lockRoomType(tx, rt.id);
       const fresh = await tx.roomType.findUnique({ where: { id: rt.id } });
       const intervals = await blockedIntervals(tx, rt.id, booking.checkOutAt, newBlockedUntil, booking.id);
@@ -704,7 +720,7 @@ export class DeskActionsService {
     const bookingRef = await this.bookingsRepo.generateBookingRef();
     const { method, reference } = guest.value;
 
-    const created = await this.serializable(async (tx) => {
+    const created = await this.locked(async (tx) => {
       await lockRoomType(tx, rt.id);
       await this.repo.lockRoomNumbers(tx, propertyId);
       const fresh = (await tx.roomType.findUnique({ where: { id: rt.id } })) ?? rt;
@@ -811,7 +827,7 @@ export class DeskActionsService {
         });
       }
       return { booking, last4: d.guestIdLast4 };
-    });
+    }, trimRoomNumber(dto.roomNumber));
 
     if (created.booking.isFlagged) {
       this.events.emit(DOMAIN_EVENTS.BOOKING_FLAGGED, {
@@ -860,7 +876,7 @@ export class DeskActionsService {
     const rt = await this.repo.roomTypeOrThrow(propertyId, roomId);
     const now = new Date();
     const until = new Date(now.getTime() + OUT_OF_ORDER_LOOKAHEAD_HOURS * HOUR_MS);
-    const updated = await this.serializable(async (tx) => {
+    const updated = await this.locked(async (tx) => {
       await lockRoomType(tx, rt.id);
       const fresh = (await tx.roomType.findUnique({ where: { id: rt.id } })) ?? rt;
       const intervals = await blockedIntervals(tx, rt.id, now, until);
@@ -878,18 +894,24 @@ export class DeskActionsService {
   async setPaused(propertyId: string, roomId: string, paused: boolean, user: AuthUser) {
     const actor = await this.repo.actor(user);
     const rt = await this.repo.roomTypeOrThrow(propertyId, roomId);
-    if (paused && !rt.isPaused) {
-      const active = await this.prisma.booking.count({
-        where: {
-          roomTypeId: rt.id,
-          status: { in: ACTIVE_STATUSES },
-          OR: [{ blockedUntil: { gt: new Date() } }, { status: BookingStatus.checked_in }],
-        },
-      });
-      const msg = pauseBlockedMessage(roomTypeName(rt.type), active);
-      if (msg) throw new ConflictException(msg);
-    }
-    const updated = await this.prisma.roomType.update({ where: { id: rt.id }, data: { isPaused: paused } });
+    // Under the room-type lock the booking paths take, so a booking can't land
+    // between the "nobody booked" check and the pause.
+    const updated = await this.locked(async (tx) => {
+      await lockRoomType(tx, rt.id);
+      const fresh = (await tx.roomType.findUnique({ where: { id: rt.id } })) ?? rt;
+      if (paused && !fresh.isPaused) {
+        const active = await tx.booking.count({
+          where: {
+            roomTypeId: rt.id,
+            status: { in: ACTIVE_STATUSES },
+            OR: [{ blockedUntil: { gt: new Date() } }, { status: BookingStatus.checked_in }],
+          },
+        });
+        const msg = pauseBlockedMessage(roomTypeName(fresh.type), active);
+        if (msg) throw new ConflictException(msg);
+      }
+      return tx.roomType.update({ where: { id: rt.id }, data: { isPaused: paused } });
+    });
     this.logger.log({ event: 'desk.room_paused', propertyId, roomTypeId: rt.id, paused, by: actor.id });
     return { ...updated, name: roomTypeName(updated.type), sellable: sellableRooms(updated) };
   }
@@ -901,12 +923,21 @@ export class DeskActionsService {
     return rt ? roomTypeName(rt.type) : '';
   }
 
-  /** SERIALIZABLE transaction with retries; repeated conflicts become a clean 409. */
-  private async serializable<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  /**
+   * Locked section (READ COMMITTED + advisory lock taken first, see
+   * withLockedTransaction). Repeated deadlocks and transactions that time out
+   * become clean 409s; a room number taken by the database backstop index
+   * becomes the usual "Room X is occupied" 409.
+   */
+  private async locked<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>, roomNumber?: string): Promise<T> {
     try {
-      return await withSerializableRetry(this.prisma, fn);
+      return await withLockedTransaction(this.prisma, fn);
     } catch (err) {
       if (err instanceof BookingConflictError) throw new ConflictException(BUSY_MESSAGE);
+      if (err instanceof TransactionBusyError) throw new ConflictException(BUSY_TRY_AGAIN_MESSAGE);
+      if (roomNumber && isInHouseRoomClash(err)) {
+        throw new ConflictException(`Room ${roomNumber} is occupied by another guest. Pick another room.`);
+      }
       throw err;
     }
   }
