@@ -258,6 +258,29 @@ describe(BookingStatusListener.name, () => {
     });
   });
 
+  describe('booking.refunded from a cancellation (H2)', () => {
+    it('always tells the owner who refunded; no second email to the guest', async () => {
+      listener.onModuleInit();
+      const handler = events.on.mock.calls.find(([event]) => event === DOMAIN_EVENTS.BOOKING_REFUNDED)?.[1];
+      await handler({
+        bookingId: 'booking-1',
+        bookingRef: 'PPH-B-00001',
+        hotelId: 'prop-1',
+        ownerId: 'owner-1',
+        guestUserId: 'guest-1',
+        amountPaise: 63000,
+        isPartial: false,
+        reason: 'Water leak',
+        refundedBy: 'Manoj (manager)',
+        notifyGuest: false,
+      });
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ ownerId: 'owner-1', title: 'Refund issued', body: expect.stringContaining('by Manoj (manager)') }),
+      );
+      expect(events.emit).not.toHaveBeenCalledWith(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, expect.anything());
+    });
+  });
+
   describe('booking.extended', () => {
     it('creates an owner notification and requests guest email delivery', async () => {
       listener.onModuleInit();

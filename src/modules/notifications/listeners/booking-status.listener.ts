@@ -133,12 +133,13 @@ export class BookingStatusListener implements OnModuleInit {
       propertyId: payload.hotelId,
       type: NotificationType.booking_update,
       title: 'Refund issued',
-      body: `Booking ${payload.bookingRef} - a ${payload.isPartial ? 'partial' : 'full'} refund of ₹${(payload.amountPaise / 100).toFixed(2)} was issued.`,
+      body: `Booking ${payload.bookingRef} - a ${payload.isPartial ? 'partial' : 'full'} refund of ₹${(payload.amountPaise / 100).toFixed(2)} was issued${payload.refundedBy ? ` by ${payload.refundedBy}` : ''}. Reason: ${payload.reason}.`,
       actionUrl: OWNER_BOOKINGS_URL,
     });
 
     // Walk-in guests have no app account (guestUserId null): nothing to send.
-    if (!payload.guestUserId) return;
+    // A cancellation's own email already states the refund.
+    if (!payload.guestUserId || payload.notifyGuest === false) return;
     this.events.emit(DOMAIN_EVENTS.NOTIFICATION_REQUESTED, {
       channel: 'email',
       templateId: 'booking_refunded',

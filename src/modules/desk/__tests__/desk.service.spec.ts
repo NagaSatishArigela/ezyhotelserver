@@ -374,6 +374,9 @@ describe('walk-ins', () => {
     expect(legs.map((l) => l.slice(0, 3))).toEqual([
       ['hotel_collected', 'debit', 210000],
       ['owner_payable', 'credit', 210000],
+      // settled at once: the hotel already holds the money
+      ['owner_payable', 'debit', 210000],
+      ['hotel_collected', 'credit', 210000],
     ]);
     expect(balanced(legs)).toBe(true);
     expect(out.guestIdMasked).toBe('••1187');
@@ -461,6 +464,8 @@ describe('desk extension', () => {
     expect(legsOf(prisma).map((l) => l.slice(0, 3))).toEqual([
       ['hotel_collected', 'debit', 84000],
       ['owner_payable', 'credit', 84000],
+      ['owner_payable', 'debit', 84000],
+      ['hotel_collected', 'credit', 84000],
     ]);
     const upd = prisma.booking.updateMany.mock.calls[0][0].data;
     expect(upd.durationHours).toBe(5);
@@ -487,26 +492,85 @@ describe('desk extension', () => {
 });
 
 describe('cancel', () => {
-  it('owner/manager cancel of a paid app booking refunds in full and emits BOOKING_CANCELLED', async () => {
-    const { actions, prisma, events } = setup();
+  const owner = { id: 'user-owner', globalRole: GlobalRole.USER };
+  const staff = { id: 'user-staff', globalRole: GlobalRole.USER };
+  const future = () => makeBooking({ checkInAt: new Date(Date.now() + 2 * HOUR), checkOutAt: new Date(Date.now() + 5 * HOUR) });
+
+  it('a manager cancels a paid app booking before check-in: full refund, refund legs, owner notified', async () => {
+    const { actions, prisma, events } = setup({ booking: future() });
     await actions.cancel(PROP, BK, 'Room AC broken, guest moved', manager);
-    expect(prisma.booking.updateMany.mock.calls[0][0].data).toMatchObject({ status: 'cancelled', refundAmountPaise: 126000 });
+    expect(prisma.booking.updateMany.mock.calls[0][0].data).toMatchObject({ status: 'cancelled', refundAmountPaise: 126000, paymentStatus: 'refunded' });
     expect(events.emit).toHaveBeenCalledWith(DOMAIN_EVENTS.BOOKING_CANCELLED, expect.objectContaining({ refundAmountPaise: 126000 }));
+    expect(events.emit).toHaveBeenCalledWith(
+      DOMAIN_EVENTS.BOOKING_REFUNDED,
+      expect.objectContaining({ amountPaise: 126000, refundedBy: 'Suresh M (manager)', notifyGuest: false }),
+    );
+    const legs = legsOf(prisma);
+    expect(legs).toEqual(
+      expect.arrayContaining([
+        ['guest_clearing', 'credit', 126000, 'refund_due'],
+        ['owner_payable', 'debit', 102000, 'refund_due'],
+        ['platform_commission', 'debit', 18000, 'refund_due'],
+        ['gst_payable', 'debit', 6000, 'refund_due'],
+      ]),
+    );
+    expect(balanced(legs)).toBe(true);
   });
 
-  it('a walk-in cancel reverses its ledger legs and records the cash handed back', async () => {
-    const { actions, prisma } = setup({ booking: makeBooking({ source: 'walk_in', status: 'checked_in', guestId: null }) });
+  it('staff can never cancel; a manager can’t after the check-in time; the owner can', async () => {
+    const s1 = setup({ booking: future() });
+    await expect(s1.actions.cancel(PROP, BK, 'Guest asked to cancel', staff)).rejects.toBeInstanceOf(ForbiddenException);
+    const s2 = setup(); // check-in was 5 min ago
+    await expect(s2.actions.cancel(PROP, BK, 'Guest asked to cancel', manager)).rejects.toThrow(/before its check-in time/);
+    expect(s2.prisma.booking.updateMany).not.toHaveBeenCalled();
+    const s3 = setup();
+    await s3.actions.cancel(PROP, BK, 'Guest asked to cancel', owner);
+    expect(s3.prisma.booking.updateMany).toHaveBeenCalled();
+  });
+
+  it('a walk-in cancel reverses what is left of its ledger and records the cash handed back', async () => {
+    const { actions, prisma, events } = setup({ booking: makeBooking({ source: 'walk_in', status: 'checked_in', guestId: null, createdAt: new Date(Date.now() - 5 * MIN) }) });
     prisma.deskPayment.findMany.mockResolvedValue([{ method: 'cash', amountPaise: 210000 }]);
     prisma.ledgerEntry.findMany.mockResolvedValue([
       { account: 'hotel_collected', direction: 'debit', amountPaise: 210000 },
       { account: 'owner_payable', direction: 'credit', amountPaise: 210000 },
+      { account: 'owner_payable', direction: 'debit', amountPaise: 210000 },
+      { account: 'hotel_collected', direction: 'credit', amountPaise: 210000 },
+      { account: 'owner_payable', direction: 'debit', amountPaise: 21000 },
+      { account: 'platform_commission', direction: 'credit', amountPaise: 21000 },
     ]);
     await actions.cancel(PROP, BK, 'Guest changed plans', manager);
     expect(legsOf(prisma).map((l) => l.slice(0, 3))).toEqual([
-      ['hotel_collected', 'credit', 210000],
-      ['owner_payable', 'debit', 210000],
+      ['owner_payable', 'credit', 21000],
+      ['platform_commission', 'debit', 21000],
     ]);
     expect(prisma.deskPayment.create.mock.calls[0][0].data).toMatchObject({ method: 'cash', amountPaise: -210000 });
+    expect(events.emit).toHaveBeenCalledWith(DOMAIN_EVENTS.BOOKING_REFUNDED, expect.objectContaining({ amountPaise: 210000, guestUserId: null }));
+  });
+
+  it('a manager can’t cancel a walk-in made more than 15 minutes ago', async () => {
+    const { actions } = setup({ booking: makeBooking({ source: 'walk_in', status: 'checked_in', guestId: null, createdAt: new Date(Date.now() - 20 * MIN) }) });
+    await expect(actions.cancel(PROP, BK, 'Guest changed plans', manager)).rejects.toThrow(/within 15 minutes/);
+  });
+});
+
+describe('collect the amount due', () => {
+  it('takes the uncollected admin extension at the desk: desk payment, settled ledger, no longer due', async () => {
+    const { actions, prisma } = setup({ booking: makeBooking({ status: 'checked_in' }) });
+    prisma.bookingExtension.findMany.mockResolvedValueOnce([{ id: 'ext-admin-1', bookingId: BK, amountPaise: 40000, gstPaise: 2000, platformFeePaise: 0 }]);
+    const out: any = await actions.collect(PROP, BK, { method: 'cash' } as any, manager);
+    expect(out.collectedPaise).toBe(42000);
+    expect(prisma.deskPayment.create.mock.calls[0][0].data).toMatchObject({ extensionId: 'ext-admin-1', method: 'cash', amountPaise: 42000 });
+    expect(balanced(legsOf(prisma))).toBe(true);
+    expect(prisma.bookingActivity.create.mock.calls[0][0].data).toMatchObject({ action: 'collected' });
+    expect(out.booking.amountDuePaise).toBe(0);
+  });
+
+  it('409 when nothing is due or the booking is not in house / completed', async () => {
+    const s1 = setup({ booking: makeBooking({ status: 'checked_in' }) });
+    await expect(s1.actions.collect(PROP, BK, { method: 'cash' } as any, manager)).rejects.toThrow('Nothing is due on this booking.');
+    const s2 = setup({ booking: makeBooking({ status: 'cancelled' }) });
+    await expect(s2.actions.collect(PROP, BK, { method: 'cash' } as any, manager)).rejects.toBeInstanceOf(ConflictException);
   });
 });
 

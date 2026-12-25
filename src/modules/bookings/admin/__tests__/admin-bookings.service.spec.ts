@@ -62,6 +62,7 @@ describe(AdminBookingsService.name, () => {
     updateIfStatus: jest.fn(),
     extendWithCapacityCheck: jest.fn(),
   };
+  const ledger = { post: jest.fn() };
   const prisma = {
     platformSettings: { upsert: jest.fn() },
     bookingExtension: { aggregate: jest.fn(async () => ({ _sum: { amountPaise: null } })) },
@@ -119,6 +120,7 @@ describe(AdminBookingsService.name, () => {
       events as never,
       new PricingService(prisma as never),
       prisma as never,
+      ledger as never,
     );
   });
 
@@ -320,7 +322,7 @@ describe(AdminBookingsService.name, () => {
         voidReason: 'Stolen card',
         paymentStatus: PaymentStatus.refunded,
         refundAmountPaise: booking.totalAmountPaise,
-      });
+      }, expect.any(Function));
       expect(repo.createAdminAction).toHaveBeenCalledWith(
         expect.objectContaining({ bookingId: 'booking-1', action: BookingAdminActionType.void }),
       );
@@ -346,6 +348,7 @@ describe(AdminBookingsService.name, () => {
         'booking-1',
         [BookingStatus.confirmed],
         expect.objectContaining({ status: BookingStatus.cancelled, cancelledBy: 'admin:admin-1' }),
+        expect.any(Function),
       );
     });
 
@@ -374,6 +377,21 @@ describe(AdminBookingsService.name, () => {
       await expect(
         service.refund('booking-1', 'admin-1', { amountPaise: 200000, reasonCategory: 'goodwill' }),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('posts proportional refund legs (memo refund_due) in the same transaction', async () => {
+      const booking = buildBooking();
+      bookingsRepo.findById.mockResolvedValue(booking);
+      bookingsRepo.updateIfStatus.mockResolvedValue({ ...booking, refundAmountPaise: 126000, paymentStatus: PaymentStatus.refunded });
+      await service.refund('booking-1', 'admin-1', { amountPaise: 126000, reasonCategory: 'goodwill' });
+      const afterWrite = bookingsRepo.updateIfStatus.mock.calls[0][3];
+      await afterWrite('tx');
+      const [txn, tx] = ledger.post.mock.calls[0];
+      expect(tx).toBe('tx');
+      const debit = txn.legs.filter((l: { direction: string }) => l.direction === 'debit').reduce((a: number, l: { amountPaise: number }) => a + l.amountPaise, 0);
+      expect(debit).toBe(126000);
+      expect(txn.legs).toContainEqual(expect.objectContaining({ account: 'guest_clearing', direction: 'credit', amountPaise: 126000, memo: 'refund_due' }));
+      expect(events.emit).toHaveBeenCalledWith(DOMAIN_EVENTS.BOOKING_REFUNDED, expect.objectContaining({ amountPaise: 126000, refundedBy: 'Ezyhotels support' }));
     });
 
     it('logs refund_partial for a partial refund and emits booking.refunded', async () => {

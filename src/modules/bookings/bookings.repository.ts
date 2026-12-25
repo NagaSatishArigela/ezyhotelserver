@@ -289,13 +289,24 @@ export class BookingsRepository {
     id: string,
     fromStatuses: BookingStatus[],
     data: Prisma.BookingUpdateInput,
+    afterWrite?: (tx: Prisma.TransactionClient, updated: Booking) => Promise<void>,
   ): Promise<Booking | null> {
-    const result = await this.prisma.booking.updateMany({
-      where: { id, status: { in: fromStatuses } },
-      data,
+    if (!afterWrite) {
+      const result = await this.prisma.booking.updateMany({
+        where: { id, status: { in: fromStatuses } },
+        data,
+      });
+      if (result.count === 0) return null;
+      return this.prisma.booking.findUnique({ where: { id } });
+    }
+    // With extra writes (ledger refund legs): all or nothing.
+    return this.prisma.$transaction(async (tx) => {
+      const result = await tx.booking.updateMany({ where: { id, status: { in: fromStatuses } }, data });
+      if (result.count === 0) return null;
+      const updated = (await tx.booking.findUnique({ where: { id } })) as Booking;
+      await afterWrite(tx, updated);
+      return updated;
     });
-    if (result.count === 0) return null;
-    return this.prisma.booking.findUnique({ where: { id } });
   }
 
   findManyByGuest(

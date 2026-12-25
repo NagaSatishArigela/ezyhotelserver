@@ -170,6 +170,16 @@ export interface BookingRefundedPayload {
   amountPaise: number;
   isPartial: boolean;
   reason: string;
+  /**
+   * Who gave the refund, for the owner's notification ("Manoj (manager)").
+   * Every refund notifies the owner (security review H2).
+   */
+  refundedBy?: string;
+  /**
+   * Email the guest too (default true). False when the refund is part of a
+   * cancellation whose own email already states the refund.
+   */
+  notifyGuest?: boolean;
 }
 
 export interface BookingExtendedPayload {

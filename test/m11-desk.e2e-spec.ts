@@ -376,6 +376,9 @@ describe('M11 front desk (e2e)', () => {
         [
           [LedgerAccount.hotel_collected, 'debit', 63_000],
           [LedgerAccount.owner_payable, 'credit', 63_000],
+          // Settled at once: the hotel already holds the money (owner_payable not inflated).
+          [LedgerAccount.owner_payable, 'debit', 63_000],
+          [LedgerAccount.hotel_collected, 'credit', 63_000],
         ].sort(),
       );
       expect(legs.some((l) => l.account === LedgerAccount.guest_clearing)).toBe(false);

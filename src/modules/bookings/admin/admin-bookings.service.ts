@@ -4,7 +4,6 @@ import {
   BookingAdminAction,
   BookingAdminActionType,
   BookingPolicy,
-  BookingSource,
   BookingStatus,
   BookingType,
   ExtensionActor,
@@ -22,6 +21,8 @@ import {
   blockedIntervals,
 } from '../bookings.repository';
 import { PrismaService } from '../../database/prisma.service';
+import { LedgerService } from '../../finance/ledger.service';
+import { postOnlineRefund } from '../../finance/refund-legs';
 import { alreadyChargedBase, extensionRates } from '../extension-pricing';
 import { calculateBookingRefund } from '../bookings.service';
 import { peakConcurrent, sellableRooms } from '../capacity';
@@ -153,6 +154,7 @@ export class AdminBookingsService {
     private readonly events: TypedEventEmitter,
     private readonly pricing: PricingService,
     private readonly prisma: PrismaService,
+    private readonly ledger: LedgerService,
   ) {}
 
   /** GET /admin/bookings (M5 spec §3.1). */
@@ -226,14 +228,19 @@ export class AdminBookingsService {
     const now = new Date();
     const reason = dto.reasonText ?? dto.reasonCategory;
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [BookingStatus.confirmed], {
-      status: BookingStatus.voided,
-      voidedAt: now,
-      voidedBy: adminId,
-      voidReason: reason,
-      paymentStatus: PaymentStatus.refunded,
-      refundAmountPaise: booking.totalAmountPaise,
-    });
+    const updated = await this.bookingsRepo.updateIfStatus(
+      id,
+      [BookingStatus.confirmed],
+      {
+        status: BookingStatus.voided,
+        voidedAt: now,
+        voidedBy: adminId,
+        voidReason: reason,
+        paymentStatus: PaymentStatus.refunded,
+        refundAmountPaise: booking.totalAmountPaise,
+      },
+      (tx) => postOnlineRefund(this.ledger, tx, booking, booking.totalAmountPaise, now),
+    );
     if (!updated) {
       throw new ConflictException(
         'This booking was just checked in by the guest. You can no longer void it.',
@@ -259,6 +266,7 @@ export class AdminBookingsService {
       reason,
       refundAmountPaise: updated.totalAmountPaise,
     });
+    this.emitRefunded(updated, updated.totalAmountPaise, reason);
 
     return updated;
   }
@@ -270,13 +278,18 @@ export class AdminBookingsService {
     const now = new Date();
     const reason = dto.reasonText ?? dto.reasonCategory;
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [BookingStatus.confirmed], {
-      status: BookingStatus.cancelled,
-      cancelledAt: now,
-      cancelledBy: `admin:${adminId}`,
-      cancelReason: reason,
-      refundAmountPaise,
-    });
+    const updated = await this.bookingsRepo.updateIfStatus(
+      id,
+      [BookingStatus.confirmed],
+      {
+        status: BookingStatus.cancelled,
+        cancelledAt: now,
+        cancelledBy: `admin:${adminId}`,
+        cancelReason: reason,
+        refundAmountPaise,
+      },
+      (tx) => postOnlineRefund(this.ledger, tx, booking, refundAmountPaise, now),
+    );
     if (!updated) {
       throw new ConflictException('This booking can no longer be cancelled.');
     }
@@ -299,8 +312,26 @@ export class AdminBookingsService {
       reason,
       refundAmountPaise,
     });
+    this.emitRefunded(updated, refundAmountPaise, reason);
 
     return updated;
+  }
+
+  /** Owner notification for a refund that came with a cancel/void (the guest's email covers it). */
+  private emitRefunded(b: Booking, amountPaise: number, reason: string): void {
+    if (amountPaise <= 0) return;
+    this.events.emit(DOMAIN_EVENTS.BOOKING_REFUNDED, {
+      bookingId: b.id,
+      bookingRef: b.bookingRef,
+      hotelId: b.propertyId,
+      ownerId: b.ownerId,
+      guestUserId: b.guestId,
+      amountPaise,
+      isPartial: amountPaise < b.totalAmountPaise,
+      reason,
+      refundedBy: 'Ezyhotels support',
+      notifyGuest: false,
+    });
   }
 
   /** POST /admin/bookings/:id/refund (M5 spec §3.5). */
@@ -321,10 +352,12 @@ export class AdminBookingsService {
     const newRefundAmountPaise = alreadyRefunded + dto.amountPaise;
     const isPartial = newRefundAmountPaise < booking.totalAmountPaise;
 
-    const updated = await this.bookingsRepo.updateIfStatus(id, [booking.status], {
-      refundAmountPaise: newRefundAmountPaise,
-      paymentStatus: PaymentStatus.refunded,
-    });
+    const updated = await this.bookingsRepo.updateIfStatus(
+      id,
+      [booking.status],
+      { refundAmountPaise: newRefundAmountPaise, paymentStatus: PaymentStatus.refunded },
+      (tx) => postOnlineRefund(this.ledger, tx, booking, dto.amountPaise, new Date()),
+    );
     if (!updated) {
       throw new ConflictException(
         'This booking was just updated by another request. Please refresh and try again.',
@@ -349,6 +382,7 @@ export class AdminBookingsService {
       amountPaise: dto.amountPaise,
       isPartial,
       reason: dto.reasonText ?? dto.reasonCategory,
+      refundedBy: 'Ezyhotels support',
     });
 
     return updated;
@@ -546,7 +580,10 @@ export class AdminBookingsService {
         hours,
         await alreadyChargedBase(this.prisma, booking),
         Number(booking.gstRatePct),
-        { walkIn: booking.source === BookingSource.walk_in },
+        // Admin extensions take no online payment: the money is collected at
+        // the desk (POST .../collect) and held by the hotel, like a desk
+        // extension, so the walk-in commission rate applies.
+        { walkIn: true },
       );
     } catch (err) {
       if (err instanceof PricingError) throw new BadRequestException(err.message);

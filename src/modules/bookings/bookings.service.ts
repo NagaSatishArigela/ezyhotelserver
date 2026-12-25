@@ -21,6 +21,8 @@ import { DOMAIN_EVENTS } from '../../common/events/domain-events';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
 import { istDateString, istDayBounds, isOnHalfHour, isWithinIstWindow } from '../../common/time/ist';
 import { PrismaService } from '../database/prisma.service';
+import { LedgerService } from '../finance/ledger.service';
+import { postOnlineRefund } from '../finance/refund-legs';
 import {
   StayLimits,
   StayPolicy,
@@ -118,6 +120,7 @@ export class BookingsService {
     private readonly events: TypedEventEmitter,
     private readonly pricing: PricingService,
     private readonly prisma: PrismaService,
+    private readonly ledger: LedgerService,
   ) {}
 
   /** Legacy availability: blocked intervals of a room type over an IST day. */
@@ -474,13 +477,19 @@ export class BookingsService {
 
     const refundAmountPaise = calculateBookingRefund(booking);
     const now = new Date();
-    const updated = await this.repo.updateIfStatus(booking.id, [BookingStatus.confirmed], {
-      status: BookingStatus.cancelled,
-      cancelledAt: now,
-      cancelledBy: 'guest',
-      cancelReason: dto.reason ?? null,
-      refundAmountPaise,
-    });
+    const updated = await this.repo.updateIfStatus(
+      booking.id,
+      [BookingStatus.confirmed],
+      {
+        status: BookingStatus.cancelled,
+        cancelledAt: now,
+        cancelledBy: 'guest',
+        cancelReason: dto.reason ?? null,
+        refundAmountPaise,
+      },
+      // Refund legs (memo refund_due) in the same transaction as the cancel.
+      async (tx) => this.postRefund(tx, booking, refundAmountPaise, now),
+    );
     if (!updated) {
       throw new ConflictException('This booking can no longer be cancelled.');
     }
@@ -494,8 +503,27 @@ export class BookingsService {
       reason: dto.reason ?? 'guest_cancelled',
       refundAmountPaise,
     });
+    if (refundAmountPaise > 0) {
+      this.events.emit(DOMAIN_EVENTS.BOOKING_REFUNDED, {
+        bookingId: updated.id,
+        bookingRef: updated.bookingRef,
+        hotelId: updated.propertyId,
+        ownerId: updated.ownerId,
+        guestUserId: updated.guestId,
+        amountPaise: refundAmountPaise,
+        isPartial: refundAmountPaise < updated.totalAmountPaise,
+        reason: dto.reason ?? 'Cancelled by the guest',
+        refundedBy: 'the guest (cancellation policy)',
+        notifyGuest: false,
+      });
+    }
 
     return updated;
+  }
+
+  /** Refund legs for an online payment (no-op for 0, unpaid or walk-in bookings). */
+  private postRefund(tx: Prisma.TransactionClient, booking: Booking, refundPaise: number, at: Date): Promise<void> {
+    return postOnlineRefund(this.ledger, tx, booking, refundPaise, at);
   }
 
   // --- Scheduled lifecycle jobs (M3 spec §5, M11 timings) ---

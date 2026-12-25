@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
 } from '@nestjs/common';
@@ -24,6 +25,8 @@ import {
   RoomType,
 } from '@prisma/client';
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
+import { REFUND_DUE_MEMO, onlineRefundLegs, refundTxnRef } from '../finance/refund-legs';
+import { cancelDeniedReason } from './desk-access';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
 import { istTimeLabel } from '../../common/time/ist';
 import { PrismaService } from '../database/prisma.service';
@@ -41,7 +44,7 @@ import {
 import { longestStayFrom, peakConcurrent, sellableRooms } from '../bookings/capacity';
 import { PricingError, Quote } from '../bookings/pricing/pricing';
 import { PricingConfig, PricingService } from '../bookings/pricing/pricing.service';
-import { alreadyChargedBase, extensionRates } from '../bookings/extension-pricing';
+import { alreadyChargedBase, dueTotal, extensionRates, uncollectedAdminExtensions } from '../bookings/extension-pricing';
 import {
   DeskLeg,
   OUT_OF_ORDER_LOOKAHEAD_HOURS,
@@ -79,6 +82,7 @@ import {
   DeskExtendDto,
   DeskNoteDto,
   DeskOptionalReasonDto,
+  DeskPaymentDto,
   DeskWalkInDto,
   OutOfOrderDto,
 } from './dto/desk.dto';
@@ -102,6 +106,8 @@ function toLedgerLegs(legs: DeskLeg[]): LedgerLeg[] {
     memo: l.memo,
   }));
 }
+
+const DESK_METHODS: DeskPaymentMethod[] = [DeskPaymentMethod.cash, DeskPaymentMethod.hotel_upi, DeskPaymentMethod.hotel_card];
 
 function methodLabel(m: DeskPaymentMethod): string {
   return m === DeskPaymentMethod.cash ? 'cash' : m === DeskPaymentMethod.hotel_upi ? 'hotel UPI' : 'hotel card';
@@ -342,26 +348,38 @@ export class DeskActionsService {
   // Cancel and refund
   // -------------------------------------------------------------------------
 
+  /**
+   * Cancel and refund (security review H2): STAFF never; MANAGER an app
+   * booking only before its check-in time and a walk-in only within 15 min of
+   * creating it; OWNER / admin anytime. App bookings are refunded in full
+   * (ledger refund legs, memo refund_due — the gateway refund itself is still a
+   * TODO in sandbox); walk-ins reverse their ledger and record the money handed
+   * back. Every refund notifies the owner.
+   */
   async cancel(propertyId: string, bookingId: string, reason: string, user: AuthUser) {
     const reasonErr = reasonError(reason);
     if (reasonErr) throw new BadRequestException(reasonErr);
     const why = reason.trim();
+    const property = await this.repo.propertyOrThrow(propertyId);
+    const viewer = await this.repo.viewer(user, property);
     const actor = await this.repo.actor(user);
     const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
     const now = new Date();
+    const denied = cancelDeniedReason(viewer.role, booking, now);
+    if (denied) throw new ForbiddenException(denied);
     const typeName = await this.typeName(propertyId, booking.roomTypeId);
 
     if (booking.source === BookingSource.walk_in) {
-      return this.cancelWalkIn(booking, why, actor, now, typeName, user);
+      return this.cancelWalkIn(booking, why, actor, now, typeName, viewer);
     }
 
     const cancellable: BookingStatus[] = [BookingStatus.confirmed, BookingStatus.pending_payment];
     if (!cancellable.includes(booking.status)) {
       throw new ConflictException('This booking can no longer be cancelled.');
     }
-    // Owner/manager "Cancel and refund" refunds in full (contract). The gateway
-    // refund itself is still a TODO in sandbox, same as the guest cancel.
-    const refundAmountPaise = booking.paymentStatus === PaymentStatus.success ? booking.totalAmountPaise : 0;
+    // Owner/manager "Cancel and refund" refunds in full (contract).
+    const paid = booking.paymentStatus === PaymentStatus.success;
+    const refundAmountPaise = paid ? booking.totalAmountPaise : 0;
 
     const updated = await this.prisma.$transaction(async (tx) => {
       const res = await tx.booking.updateMany({
@@ -372,9 +390,14 @@ export class DeskActionsService {
           cancelledBy: `staff:${actor.id}`,
           cancelReason: why,
           refundAmountPaise,
+          ...(refundAmountPaise > 0 ? { paymentStatus: PaymentStatus.refunded } : {}),
         },
       });
       if (res.count === 0) throw new ConflictException('This booking can no longer be cancelled.');
+      const legs = onlineRefundLegs(booking, refundAmountPaise);
+      if (legs.length >= 2) {
+        await this.ledger.post({ txnRef: refundTxnRef(booking.bookingRef, now), refType: 'booking', refId: booking.id, legs }, tx);
+      }
       await this.repo.activity(
         tx,
         booking,
@@ -396,20 +419,39 @@ export class DeskActionsService {
         refundAmountPaise,
       });
     }
-    return this.repo.viewOne(updated, { typeName, viewer: await this.viewerFor(updated.propertyId, user) });
+    this.emitRefunded(updated, refundAmountPaise, why, actor, viewer);
+    return this.repo.viewOne(updated, { typeName, viewer });
+  }
+
+  /** Owner notification for every refund (H2); the cancel email already tells the guest. */
+  private emitRefunded(b: Booking, amountPaise: number, reason: string, actor: DeskActor, viewer: DeskViewer) {
+    if (amountPaise <= 0) return;
+    this.events.emit(DOMAIN_EVENTS.BOOKING_REFUNDED, {
+      bookingId: b.id,
+      bookingRef: b.bookingRef,
+      hotelId: b.propertyId,
+      ownerId: b.ownerId,
+      guestUserId: b.guestId,
+      amountPaise,
+      isPartial: amountPaise < b.totalAmountPaise,
+      reason,
+      refundedBy: `${actor.name} (${viewer.role})`,
+      notifyGuest: false,
+    });
   }
 
   /**
-   * Cancel a walk-in: undo every ledger leg posted for it (netted per account)
-   * and record negative desk-payment rows so the shift's cash/UPI/card totals
-   * show the money handed back.
+   * Cancel a walk-in: undo every ledger leg posted for it (netted per account —
+   * after the settling pair only a commission is left) and record negative
+   * desk-payment rows so the shift's cash/UPI/card totals show the money
+   * handed back.
    */
-  private async cancelWalkIn(booking: Booking, why: string, actor: DeskActor, now: Date, typeName: string, user: AuthUser) {
+  private async cancelWalkIn(booking: Booking, why: string, actor: DeskActor, now: Date, typeName: string, viewer: DeskViewer) {
     const cancellable: BookingStatus[] = [BookingStatus.checked_in, BookingStatus.confirmed];
     if (!cancellable.includes(booking.status)) {
       throw new ConflictException('This walk-in can no longer be cancelled.');
     }
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const payments = await tx.deskPayment.findMany({ where: { bookingId: booking.id, propertyId: booking.propertyId } });
       const byMethod = new Map<DeskPaymentMethod, number>();
       for (const p of payments) byMethod.set(p.method, (byMethod.get(p.method) ?? 0) + p.amountPaise);
@@ -451,7 +493,7 @@ export class DeskActionsService {
         },
         select: { account: true, direction: true, amountPaise: true },
       });
-      const legs = reversalLegs(posted, `Walk-in cancelled: ${booking.bookingRef}`);
+      const legs = reversalLegs(posted, `${REFUND_DUE_MEMO}: walk-in cancelled ${booking.bookingRef}`);
       if (legs.length >= 2) {
         await this.ledger.post(
           { txnRef: `WALKIN-CANCEL-${booking.bookingRef}`, refType: 'booking', refId: booking.id, legs: toLedgerLegs(legs) },
@@ -465,9 +507,10 @@ export class DeskActionsService {
         'cancelled',
         refundPaise > 0 ? `Walk-in cancelled · ${inr(refundPaise)} handed back · ${why}` : `Walk-in cancelled · ${why}`,
       );
-      return (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking;
+      return { after: (await tx.booking.findUnique({ where: { id: booking.id } })) as Booking, refundPaise };
     });
-    return this.repo.viewOne(updated, { typeName, viewer: await this.viewerFor(updated.propertyId, user) });
+    this.emitRefunded(result.after, result.refundPaise, why, actor, viewer);
+    return this.repo.viewOne(result.after, { typeName, viewer });
   }
 
   // -------------------------------------------------------------------------
@@ -696,6 +739,63 @@ export class DeskActionsService {
       if (err instanceof PricingError) throw new BadRequestException(err.message);
       throw err;
     }
+  }
+
+  /**
+   * POST bookings/:id/collect `{ method, reference? }` {O,M,S}: take the money
+   * still due for admin extensions (amountDuePaise) at the desk. One
+   * DeskPayment per due extension (extensionId set, so it is no longer due)
+   * and desk ledger legs (held by the hotel, settled at once). Serialised per
+   * booking so two desks can't collect the same amount twice.
+   */
+  async collect(propertyId: string, bookingId: string, dto: DeskPaymentDto, user: AuthUser) {
+    const property = await this.repo.propertyOrThrow(propertyId);
+    const viewer = await this.repo.viewer(user, property);
+    const actor = await this.repo.actor(user);
+    const booking = await this.repo.bookingOrThrow(propertyId, bookingId);
+    const collectable: BookingStatus[] = [BookingStatus.checked_in, BookingStatus.completed];
+    if (!collectable.includes(booking.status)) {
+      throw new ConflictException('Nothing can be collected for this booking.');
+    }
+    const method = dto.method;
+    if (!method || !(DESK_METHODS as string[]).includes(method)) {
+      throw new BadRequestException('Pick how the guest paid: cash, the hotel’s UPI or the hotel’s card machine.');
+    }
+    const reference = (dto.reference ?? '').trim() || null;
+
+    const result = await this.locked(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'collect:' + booking.id}::text, 0))`;
+      const due = (await uncollectedAdminExtensions(tx, [booking.id])).get(booking.id) ?? [];
+      if (due.length === 0) throw new ConflictException('Nothing is due on this booking.');
+      const payments: DeskPayment[] = [];
+      for (const e of due) {
+        payments.push(
+          await tx.deskPayment.create({
+            data: {
+              bookingId: booking.id,
+              propertyId,
+              extensionId: e.id,
+              method,
+              amountPaise: e.amountPaise + e.gstPaise,
+              reference,
+              takenByUserId: actor.id,
+              takenByName: actor.name,
+            },
+          }),
+        );
+        const legs = deskSaleLegs(e.amountPaise, e.gstPaise, e.platformFeePaise, `Collected for extra hours ${booking.bookingRef}`);
+        await this.ledger.post(
+          { txnRef: `DESKCOLLECT-${booking.bookingRef}-${e.id.slice(0, 8)}`, refType: 'booking', refId: booking.id, legs: toLedgerLegs(legs) },
+          tx,
+        );
+      }
+      const total = dueTotal(due);
+      await this.repo.activity(tx, booking, actor, 'collected', `Collected ${inr(total)} (${methodLabel(method)}) for extra hours`);
+      return { payments, total };
+    });
+    const after = (await this.prisma.booking.findUnique({ where: { id: booking.id } })) as Booking;
+    const view = await this.repo.viewOne(after, { typeName: await this.typeName(propertyId, after.roomTypeId), viewer });
+    return { booking: view, collectedPaise: result.total, deskPayments: result.payments };
   }
 
   // -------------------------------------------------------------------------

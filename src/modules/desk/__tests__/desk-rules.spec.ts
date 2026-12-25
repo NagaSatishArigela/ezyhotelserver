@@ -210,12 +210,20 @@ describe('desk-rules: money', () => {
     expect(legs.map((l) => [l.account, l.direction, l.amountPaise])).toEqual([
       ['hotel_collected', 'debit', 105000],
       ['owner_payable', 'credit', 105000],
+      ['owner_payable', 'debit', 105000],
+      ['hotel_collected', 'credit', 105000],
     ]);
     expect(legsBalance(legs)).toBe(true);
+    // Settled at once: the hotel holds the money, the platform owes nothing.
+    const net = (acc: string) => legs.filter((l) => l.account === acc).reduce((s, l) => s + (l.direction === 'credit' ? l.amountPaise : -l.amountPaise), 0);
+    expect(net('owner_payable')).toBe(0);
+    expect(net('hotel_collected')).toBe(0);
   });
   it('walk-in commission is netted from the owner and still balances', () => {
     const legs = deskSaleLegs(100000, 5000, 10000, 'Walk-in X');
-    expect(legs).toHaveLength(4);
+    expect(legs).toHaveLength(6);
+    // Only the commission receivable is left on owner_payable.
+    expect(legs.filter((l) => l.account === 'owner_payable').reduce((s, l) => s + (l.direction === 'credit' ? l.amountPaise : -l.amountPaise), 0)).toBe(-10000);
     expect(legs.filter((l) => l.memo === 'walk_in_commission').map((l) => [l.account, l.direction])).toEqual([
       ['owner_payable', 'debit'],
       ['platform_commission', 'credit'],
@@ -227,8 +235,14 @@ describe('desk-rules: money', () => {
     const rev = reversalLegs(posted, 'undo');
     expect(legsBalance(rev)).toBe(true);
     expect(reversalLegs([...posted, ...rev], 'again')).toEqual([]);
-    const hc = rev.find((l) => l.account === 'hotel_collected');
-    expect(hc).toEqual({ account: 'hotel_collected', direction: 'credit', amountPaise: 126000, memo: 'undo' });
+    // After settling, only the commission is left to undo.
+    expect(rev.find((l) => l.account === 'hotel_collected')).toBeUndefined();
+    expect(rev).toEqual(
+      expect.arrayContaining([
+        { account: 'owner_payable', direction: 'credit', amountPaise: 12000, memo: 'undo' },
+        { account: 'platform_commission', direction: 'debit', amountPaise: 12000, memo: 'undo' },
+      ]),
+    );
   });
   it('shift totals by method, refunds net out', () => {
     expect(

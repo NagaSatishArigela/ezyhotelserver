@@ -427,18 +427,27 @@ export interface DeskLeg {
 
 export const WALK_IN_COMMISSION_MEMO = 'walk_in_commission';
 
+export const DESK_SETTLED_MEMO = 'settled_at_desk';
+
 /**
- * Ledger legs for money taken at the desk (plan §6): the hotel holds the
- * money (debit hotel_collected), the sale is the hotel's own including GST
- * (credit owner_payable), and any walk-in commission is owed by the owner and
- * netted from the next payout (debit owner_payable, credit platform_commission,
- * memo walk_in_commission). Zero legs are dropped; the set always balances.
+ * Ledger legs for money taken at the desk (plan §6, CTO review): the hotel
+ * takes the money (debit hotel_collected), the sale is the hotel's own
+ * including GST (credit owner_payable) — and because the hotel ALREADY HOLDS
+ * that money, a settling pair (debit owner_payable, credit hotel_collected,
+ * memo settled_at_desk) closes it at once, so owner_payable is never inflated
+ * by money the platform will not pay out. What remains is only the walk-in
+ * commission the owner owes (debit owner_payable, credit platform_commission,
+ * memo walk_in_commission) — a receivable netted from a later payout (TODO in
+ * payouts while walkInCommissionPct is 0). Zero legs are dropped; the set
+ * always balances.
  */
 export function deskSaleLegs(basePaise: number, gstPaise: number, commissionPaise: number, what: string): DeskLeg[] {
   const total = basePaise + gstPaise;
   const legs: DeskLeg[] = [
     { account: 'hotel_collected', direction: 'debit', amountPaise: total, memo: `${what}: paid at the desk, held by the hotel` },
     { account: 'owner_payable', direction: 'credit', amountPaise: total, memo: `${what}: hotel’s own sale incl. GST` },
+    { account: 'owner_payable', direction: 'debit', amountPaise: total, memo: DESK_SETTLED_MEMO },
+    { account: 'hotel_collected', direction: 'credit', amountPaise: total, memo: DESK_SETTLED_MEMO },
   ];
   if (commissionPaise > 0) {
     legs.push(

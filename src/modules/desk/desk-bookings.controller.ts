@@ -28,6 +28,7 @@ import {
   DeskFormCDto,
   DeskNoteDto,
   DeskOptionalReasonDto,
+  DeskPaymentDto,
   DeskReasonDto,
   OwnerBookingsQueryDto,
 } from './dto/desk.dto';
@@ -122,7 +123,7 @@ export class DeskBookingsController {
     return this.actions.reinstate(propertyId, bookingId, dto.reason, user);
   }
 
-  @ApiOperation({ summary: 'Cancel: full refund for app bookings, ledger reversal for walk-ins' })
+  @ApiOperation({ summary: 'Cancel and refund (staff: never; manager: app booking before check-in, walk-in within 15 min; owner: anytime)' })
   @HttpCode(HttpStatus.OK)
   @Post('bookings/:bookingId/cancel')
   cancel(
@@ -132,6 +133,18 @@ export class DeskBookingsController {
     @CurrentUser() user: JwtPayload,
   ) {
     return this.actions.cancel(propertyId, bookingId, dto.reason, user);
+  }
+
+  @ApiOperation({ summary: 'Collect the amount due (admin extensions) at the desk: desk payment + ledger' })
+  @HttpCode(HttpStatus.OK)
+  @Post('bookings/:bookingId/collect')
+  collect(
+    @Param('propertyId', ParseUUIDPipe) propertyId: string,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
+    @Body() dto: DeskPaymentDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.actions.collect(propertyId, bookingId, dto, user);
   }
 
   @ApiOperation({ summary: 'Add a desk note (request, complaint, damage, lost item, police, other)' })

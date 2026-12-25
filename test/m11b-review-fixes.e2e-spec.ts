@@ -1,9 +1,21 @@
 import { INestApplication } from '@nestjs/common';
-import { BookingStatus, Property, PropertyRole, RoomType, User } from '@prisma/client';
+import { BookingSource, BookingStatus, GlobalRole, Property, PropertyRole, RoomType, User } from '@prisma/client';
 import { isInHouseRoomClash } from '../src/modules/desk/desk-actions.service';
+import { LedgerService } from '../src/modules/finance/ledger.service';
+import { onlineRefundLegs } from '../src/modules/finance/refund-legs';
 import { createTestApp } from './utils/test-app';
 import { resetDatabase } from './utils/reset-database';
-import { M11Fixtures } from './utils/m11-fixtures';
+import { M11Fixtures, MINUTE_MS, errMsg, nextHalfHour } from './utils/m11-fixtures';
+
+async function waitFor<T>(fn: () => Promise<T | null | undefined | false>, ms = 3000): Promise<T> {
+  const until = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v as T;
+    if (Date.now() > until) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
 
 /**
  * M11b e2e — fixes from the CTO and security reviews (Dec 25), over real HTTP
@@ -48,8 +60,6 @@ describe('M11b review fixes (e2e)', () => {
     staffToken = await f.tokenFor(staff);
   });
 
-  // Used by later blocks.
-  void staffToken;
 
   const bk = (id: string, p = '') => `/owner/properties/${property.id}/bookings/${id}${p}`;
   const desk = (p = '') => `/owner/properties/${property.id}/desk${p}`;
@@ -111,6 +121,155 @@ describe('M11b review fixes (e2e)', () => {
       expect(tl.body.roomTypes[0]).toMatchObject({ outOfOrder: 1, outOfOrderReason: 'AC repair' });
       const fr = await as(managerToken, 'get', desk('/free-rooms?hours=3')).expect(200);
       expect(fr.body[0]).toMatchObject({ minHours: 3, maxHours: 168 });
+    });
+  });
+
+  const walkIn = (o: Record<string, unknown> = {}) => ({
+    roomTypeId: room.id,
+    hours: 3,
+    guestName: 'Walk In Guest',
+    guestPhone: '9811122233',
+    guestCount: 1,
+    guestIdType: 'aadhaar',
+    guestIdLast4: '4321',
+    nationality: 'Indian',
+    idSeen: true,
+    roomNumber: '201',
+    payment: { method: 'cash' },
+    ...o,
+  });
+
+  async function appBooking(checkInAt: Date, hours = 3, rt: RoomType = room) {
+    const guest = await f.createUser();
+    const token = await f.tokenFor(guest);
+    const created = await as(token, 'post', '/bookings')
+      .send({ propertyId: property.id, roomTypeId: rt.id, checkInAt: checkInAt.toISOString(), durationHours: hours, guestCount: 1 })
+      .expect(201);
+    await f.payAndConfirm(created.body.id, token);
+    return { id: created.body.id as string, guest, token };
+  }
+
+  describe('money actions (security H2)', () => {
+    it('staff never cancel; a manager only before check-in (app) or within 15 min (walk-in); the owner anytime; refunds notify the owner', async () => {
+      const soon = await appBooking(nextHalfHour(180));
+      expect(errMsg(await as(staffToken, 'post', bk(soon.id, '/cancel')).send({ reason: 'Guest asked to cancel' }).expect(403))).toMatch(/Only the owner or a manager/);
+      const staffView = await as(staffToken, 'get', bk(soon.id)).expect(200);
+      expect(staffView.body).toMatchObject({ canCancel: false });
+      expect(staffView.body.allowedActions).not.toContain('cancel');
+      expect((await as(managerToken, 'get', bk(soon.id)).expect(200)).body.canCancel).toBe(true);
+      await as(managerToken, 'post', bk(soon.id, '/cancel')).send({ reason: 'Guest asked to cancel' }).expect(200);
+      const n = await waitFor(() => f.prisma.notification.findFirst({ where: { ownerId: owner.id, title: 'Refund issued' } }));
+      expect(n.body).toContain('Manoj Manager (manager)');
+
+      // Past its check-in time: only the owner.
+      const late = await appBooking(nextHalfHour(60));
+      await f.prisma.booking.update({ where: { id: late.id }, data: { checkInAt: new Date(Date.now() - 5 * MINUTE_MS) } });
+      expect(errMsg(await as(managerToken, 'post', bk(late.id, '/cancel')).send({ reason: 'Guest asked to cancel' }).expect(403))).toMatch(/before its check-in time/);
+      await as(ownerToken, 'post', bk(late.id, '/cancel')).send({ reason: 'Guest asked to cancel' }).expect(200);
+
+      // Walk-ins: a manager within 15 minutes of creating it, then only the owner.
+      const w1 = await as(managerToken, 'post', desk('/walk-ins')).send(walkIn()).expect(201);
+      await as(managerToken, 'post', bk(w1.body.id, '/cancel')).send({ reason: 'Typed the wrong room' }).expect(200);
+      const w2 = await as(managerToken, 'post', desk('/walk-ins')).send(walkIn({ roomNumber: '202' })).expect(201);
+      await f.prisma.booking.update({ where: { id: w2.body.id }, data: { createdAt: new Date(Date.now() - 20 * MINUTE_MS) } });
+      expect(errMsg(await as(managerToken, 'post', bk(w2.body.id, '/cancel')).send({ reason: 'Guest changed plans' }).expect(403))).toMatch(/within 15 minutes/);
+      await as(ownerToken, 'post', bk(w2.body.id, '/cancel')).send({ reason: 'Guest changed plans' }).expect(200);
+      await waitFor(async () => (await f.prisma.notification.count({ where: { ownerId: owner.id, title: 'Refund issued' } })) >= 4);
+    });
+
+    it('staff = manager for everything else (walk-in, notes)', async () => {
+      const w = await as(staffToken, 'post', desk('/walk-ins')).send(walkIn()).expect(201);
+      await as(staffToken, 'post', bk(w.body.id, '/notes')).send({ category: 'request', text: 'Extra towels please' }).expect(201);
+    });
+  });
+
+  describe('amount due and desk collect (items 1–2)', () => {
+    it('admin extension → amountDuePaise on desk views → collect at the desk clears it and records the payment + ledger', async () => {
+      const admin = await f.createUser({ globalRole: GlobalRole.ADMIN });
+      const adminToken = await f.tokenFor(admin);
+      const b = await f.seedBooking(property, room, { status: BookingStatus.checked_in, roomNumber: '101', pricingSnapshot: { hourlyRatePaise: 20_000, fulldayRatePaise: 100_000 } });
+      const q = await as(adminToken, 'post', `/admin/bookings/${b.id}/extend/quote`).send({ hours: 1 }).expect(200);
+      // 3 h → 4 h at ₹200/h: ₹200 + 5 % GST.
+      expect(q.body).toMatchObject({ hoursAdded: 1, amountPaise: 20_000, gstPaise: 1_000, amountDuePaise: 21_000, available: true });
+      await as(adminToken, 'post', `/admin/bookings/${b.id}/extend`).send({ hours: 1, reasonText: 'Desk was offline' }).expect(201);
+      await as(adminToken, 'post', `/admin/bookings/${b.id}/extend`).send({ hours: 1, newCheckOutAt: new Date().toISOString(), reasonText: 'Old body shape' }).expect(400);
+
+      const before = await as(staffToken, 'get', bk(b.id)).expect(200);
+      expect(before.body).toMatchObject({ amountDuePaise: 21_000 });
+      expect(before.body.allowedActions).toContain('collect');
+
+      const c = await as(staffToken, 'post', bk(b.id, '/collect')).send({ method: 'hotel_upi', reference: 'UPI-77' }).expect(200);
+      expect(c.body).toMatchObject({ collectedPaise: 21_000, booking: { amountDuePaise: 0 } });
+      const pay = await f.prisma.deskPayment.findMany({ where: { bookingId: b.id } });
+      expect(pay).toEqual([expect.objectContaining({ method: 'hotel_upi', amountPaise: 21_000, reference: 'UPI-77' })]);
+      expect(errMsg(await as(staffToken, 'post', bk(b.id, '/collect')).send({ method: 'cash' }).expect(409))).toMatch(/Nothing is due/);
+      expect(await f.ledgerImbalance()).toEqual({ overall: 0, unbalancedTxns: [] });
+
+      // Hours already collected count: the next desk extension is priced against them.
+      const dq = await as(managerToken, 'post', bk(b.id, '/extend/quote')).send({ hours: 1 }).expect(200);
+      expect(dq.body).toMatchObject({ amountPaise: 20_000 }); // 5 h = ₹1,000 (cap) − ₹800 already charged
+    });
+  });
+
+  describe('ledger reconciles (item 3)', () => {
+    it('after app bookings, extensions (guest, desk, admin+collect), walk-ins, cancels and refunds', async () => {
+      const admin = await f.createUser({ globalRole: GlobalRole.ADMIN });
+      const adminToken = await f.tokenFor(admin);
+      const wide = await f.seedRoomType(property.id, { type: 'suite', count: 3, hourlyRatePaise: 20_000, fulldayRatePaise: 400_000 });
+
+      // A: paid app stay, checked in at the desk, extended by the guest, the desk and an admin.
+      const a = await appBooking(nextHalfHour(60), 3, wide);
+      await f.prisma.booking.update({ where: { id: a.id }, data: { checkInAt: new Date() } });
+      await as(managerToken, 'post', bk(a.id, '/check-in')).send({ roomNumber: 'S1', guestIdType: 'aadhaar', guestIdLast4: '1111', nationality: 'India', guestCount: 1, idSeen: true }).expect(200);
+      const order = await as(a.token, 'post', `/bookings/${a.id}/extend/order`).send({ hours: 2 }).expect(201);
+      const sim = await as(a.token, 'post', `/bookings/${a.id}/extend/simulate`).send({ orderId: order.body.orderId }).expect(201);
+      await as(a.token, 'post', `/bookings/${a.id}/extend/verify`).send({ orderId: order.body.orderId, paymentId: sim.body.paymentId, signature: sim.body.signature }).expect(201);
+      await as(managerToken, 'post', bk(a.id, '/extend')).send({ hours: 1, payment: { method: 'cash' } }).expect(200);
+      await as(adminToken, 'post', `/admin/bookings/${a.id}/extend`).send({ hours: 1, reasonText: 'Desk was offline' }).expect(201);
+      await as(managerToken, 'post', bk(a.id, '/collect')).send({ method: 'hotel_card' }).expect(200);
+      await as(managerToken, 'post', bk(a.id, '/check-out')).send({ early: true }).expect(200);
+      // Admin partial refund on the completed stay.
+      await as(adminToken, 'post', `/admin/bookings/${a.id}/refund`).send({ amountPaise: 10_000, reasonCategory: 'goodwill' }).expect(201);
+
+      // B: guest cancels early (full refund). C: owner cancels (full refund).
+      const bb = await appBooking(nextHalfHour(240), 3, wide);
+      await as(bb.token, 'post', `/bookings/${bb.id}/cancel`).send({ reason: 'Plans changed' }).expect(201);
+      const cc = await appBooking(nextHalfHour(240), 3, wide);
+      await as(ownerToken, 'post', bk(cc.id, '/cancel')).send({ reason: 'Water leak in the room' }).expect(200);
+
+      // Walk-ins: one stays, one is cancelled.
+      await as(managerToken, 'post', desk('/walk-ins')).send(walkIn()).expect(201);
+      const w2 = await as(managerToken, 'post', desk('/walk-ins')).send(walkIn({ roomNumber: '202' })).expect(201);
+      await as(managerToken, 'post', bk(w2.body.id, '/cancel')).send({ reason: 'Guest changed plans' }).expect(200);
+
+      expect(await f.ledgerImbalance()).toEqual({ overall: 0, unbalancedTxns: [] });
+      const bal = await app.get(LedgerService).balances();
+      // Money the hotel holds never sits on the platform's books.
+      expect(bal.hotel_collected ?? 0).toBe(0);
+
+      // guest_clearing: −(captured online) + (refunds due).
+      const captured = await f.prisma.payment.aggregate({ where: { status: 'captured' }, _sum: { amountPaise: true } });
+      const apps = await f.prisma.booking.findMany({ where: { source: BookingSource.app } });
+      const refunded = apps.reduce((s, x) => s + (x.refundAmountPaise ?? 0), 0);
+      expect(bal.guest_clearing).toBe(-(captured._sum.amountPaise ?? 0) + refunded);
+      const bRef = apps.find((x) => x.id === bb.id)!;
+      const cRef = apps.find((x) => x.id === cc.id)!;
+      expect(bRef.refundAmountPaise).toBe(bRef.totalAmountPaise);
+      expect(cRef.refundAmountPaise).toBe(cRef.totalAmountPaise);
+      expect(refunded).toBe(bRef.totalAmountPaise + cRef.totalAmountPaise + 10_000);
+
+      // owner_payable: owner earnings on online money − the owner share of each refund
+      // (walk-in commission is 0 at launch and desk money settles at once).
+      const refundLegs = await f.prisma.ledgerEntry.findMany({ where: { memo: 'refund_due', account: 'owner_payable' } });
+      const earned = apps
+        .filter((x) => x.paymentStatus !== 'pending')
+        .reduce((s, x) => s + x.baseAmountPaise - x.platformFeePaise, 0);
+      expect(bal.owner_payable).toBe(earned - refundLegs.reduce((s, l) => s + l.amountPaise, 0));
+      // The refund legs mirror the capture: e.g. B's full refund.
+      const bRow = apps.find((x) => x.id === bb.id)!;
+      const bLegs = onlineRefundLegs(bRow, bRow.refundAmountPaise ?? 0);
+      const bOwner = await f.prisma.ledgerEntry.findFirst({ where: { refId: bb.id, memo: 'refund_due', account: 'owner_payable' } });
+      expect(bOwner?.amountPaise).toBe(bLegs.find((l) => l.account === 'owner_payable')?.amountPaise);
     });
   });
 

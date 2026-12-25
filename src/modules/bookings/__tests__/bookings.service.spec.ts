@@ -144,6 +144,7 @@ describe(BookingsService.name, () => {
     emit: jest.fn(),
     on: jest.fn(),
   };
+  const ledger = { post: jest.fn() };
   // PlatformSettings as stored (Decimals read through Number()). The real
   // PricingService runs on top, so these tests exercise the actual rules.
   const settings = {
@@ -188,6 +189,7 @@ describe(BookingsService.name, () => {
       events as never,
       pricing,
       prisma as never,
+      ledger as never,
     );
   });
 
@@ -753,6 +755,8 @@ describe(BookingsService.name, () => {
     it('refunds 100% for hourly cancellations >= 2 hours before check-in', async () => {
       jest.useFakeTimers().setSystemTime(new Date('2026-06-11T13:00:00.000Z')); // checkIn at 15:00 -> 2hrs out
       const booking = buildBooking({
+        source: 'app',
+        paymentStatus: 'success',
         status: BookingStatus.confirmed,
         bookingType: BookingType.hourly,
         checkInAt: new Date('2026-06-11T15:00:00.000Z'),
@@ -769,11 +773,23 @@ describe(BookingsService.name, () => {
         cancelledBy: 'guest',
         cancelReason: 'change of plans',
         refundAmountPaise: 283200,
-      });
+      }, expect.any(Function));
       expect(events.emit).toHaveBeenCalledWith(
         DOMAIN_EVENTS.BOOKING_CANCELLED,
         expect.objectContaining({ refundAmountPaise: 283200, reason: 'change of plans' }),
       );
+      // Every refund tells the owner (the cancel email already tells the guest).
+      expect(events.emit).toHaveBeenCalledWith(
+        DOMAIN_EVENTS.BOOKING_REFUNDED,
+        expect.objectContaining({ amountPaise: 283200, notifyGuest: false }),
+      );
+      // The refund legs are posted inside the cancel transaction, memo refund_due.
+      const afterWrite = repo.updateIfStatus.mock.calls[0][3];
+      await afterWrite('tx', booking);
+      const txn = ledger.post.mock.calls[0][0];
+      expect(ledger.post.mock.calls[0][1]).toBe('tx');
+      expect(txn.legs.every((l: { memo: string }) => l.memo === 'refund_due')).toBe(true);
+      expect(txn.legs.find((l: { account: string }) => l.account === 'guest_clearing')).toMatchObject({ direction: 'credit', amountPaise: 283200 });
       jest.useRealTimers();
     });
 
@@ -794,6 +810,7 @@ describe(BookingsService.name, () => {
         'booking-1',
         [BookingStatus.confirmed],
         expect.objectContaining({ refundAmountPaise: 0 }),
+        expect.any(Function),
       );
       jest.useRealTimers();
     });
@@ -816,6 +833,7 @@ describe(BookingsService.name, () => {
         'booking-1',
         [BookingStatus.confirmed],
         expect.objectContaining({ refundAmountPaise: 590000 }),
+        expect.any(Function),
       );
       jest.useRealTimers();
     });
@@ -838,6 +856,7 @@ describe(BookingsService.name, () => {
         'booking-1',
         [BookingStatus.confirmed],
         expect.objectContaining({ refundAmountPaise: 295000 }),
+        expect.any(Function),
       );
       jest.useRealTimers();
     });
