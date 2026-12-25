@@ -14,3 +14,15 @@ CREATE UNIQUE INDEX "bookings_property_in_house_room_key"
 -- (status + check_out_at) per property.
 CREATE INDEX "bookings_property_id_checked_in_at_idx" ON "bookings"."bookings"("property_id", "checked_in_at");
 CREATE INDEX "bookings_property_id_status_check_out_at_idx" ON "bookings"."bookings"("property_id", "status", "check_out_at");
+
+-- Security review M1: history rows must not carry the guest ID's last 4
+-- digits ("· Aadhaar ••3310" → "· ID recorded: Aadhaar"). Only the decrypting
+-- booking views show "••3310" (from the encrypted column).
+UPDATE "bookings"."booking_activity"
+SET "details" = regexp_replace(
+  "details",
+  ' · (Aadhaar|Passport|Driving licence|Voter ID|Other ID|ID) ••[0-9]{4}',
+  ' · ID recorded: \1',
+  'g'
+)
+WHERE "details" ~ '••[0-9]{4}';

@@ -1,4 +1,6 @@
 import { INestApplication } from '@nestjs/common';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { BookingSource, BookingStatus, GlobalRole, Property, PropertyRole, RoomType, User } from '@prisma/client';
 import { isInHouseRoomClash } from '../src/modules/desk/desk-actions.service';
 import { LedgerService } from '../src/modules/finance/ledger.service';
@@ -311,6 +313,47 @@ describe('M11b review fixes (e2e)', () => {
       const sa = await f.createUser({ globalRole: GlobalRole.SUPER_ADMIN });
       const saToken = await f.tokenFor(sa);
       await as(saToken, 'patch', '/super-admin/settings').send({ walkInCommissionPct: 5 }).expect(400);
+    });
+  });
+
+  describe('analytics (item 13) and legacy availability (L9)', () => {
+    it('owner analytics: hours sold vs sellable and lengthMix as an ordered array', async () => {
+      await as(managerToken, 'post', desk('/walk-ins')).send(walkIn({ hours: 5 })).expect(201);
+      const a = await as(ownerToken, 'get', `/owner/properties/${property.id}/analytics?days=7`).expect(200);
+      expect(a.body.totals).toMatchObject({ avgHoursPerStay: 5, avgHours: 5, roomHoursSold: 5, roomHoursSellable: 3 * 7 * 24 });
+      expect(a.body.lengthMix.map((m: { bucket: string }) => m.bucket)).toEqual(['<3h', '3–6h', '6–12h', '12–24h', 'multi-day']);
+      expect(a.body.lengthMix[1]).toEqual({ bucket: '3–6h', count: 1 });
+    });
+
+    it('legacy availability is 404 for a property that is not live and never lists intervals', async () => {
+      const date = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+      const ok = await f.http().get(`/properties/${property.id}/availability`).query({ roomTypeId: room.id, date }).expect(200);
+      expect(ok.body.hours).toHaveLength(24);
+      expect(ok.body.bookedIntervals).toBeUndefined();
+      await f.prisma.property.update({ where: { id: property.id }, data: { status: 'pending_review' } });
+      await f.http().get(`/properties/${property.id}/availability`).query({ roomTypeId: room.id, date }).expect(404);
+    });
+  });
+
+  describe('guest ID digits in history (M1)', () => {
+    it('new history rows say "ID recorded"; the m11b migration scrubs old rows', async () => {
+      const b = await f.seedBooking(property, room);
+      await as(managerToken, 'post', bk(b.id, '/check-in')).send({ roomNumber: '7', guestIdType: 'aadhaar', guestIdLast4: '9081', nationality: 'Indian', guestCount: 1, idSeen: true }).expect(200);
+      const w = await as(managerToken, 'post', desk('/walk-ins')).send(walkIn({ guestIdLast4: '5566' })).expect(201);
+      const rows = await f.prisma.bookingActivity.findMany({ where: { bookingId: { in: [b.id, w.body.id] } } });
+      expect(rows.map((r) => r.details).join(' | ')).not.toMatch(/9081|5566/);
+      expect(rows.find((r) => r.action === 'checked_in')?.details).toContain('ID recorded: Aadhaar');
+      // The decrypting view still shows the masked digits.
+      expect((await as(managerToken, 'get', bk(b.id)).expect(200)).body.guestIdMasked).toBe('••9081');
+
+      // Old rows written before the fix are rewritten by the migration's UPDATE.
+      const old = await f.prisma.bookingActivity.create({
+        data: { bookingId: b.id, propertyId: property.id, actorName: 'Old', action: 'checked_in', details: 'Checked in · room 104 · Driving licence ••3310' },
+      });
+      const sql = readFileSync(join(__dirname, '../prisma/migrations/20261225010000_m11b_review_fixes/migration.sql'), 'utf8');
+      const update = sql.slice(sql.indexOf('UPDATE "bookings"."booking_activity"'));
+      await f.prisma.$executeRawUnsafe(update.slice(0, update.indexOf(';') + 1));
+      expect((await f.prisma.bookingActivity.findUniqueOrThrow({ where: { id: old.id } })).details).toBe('Checked in · room 104 · ID recorded: Driving licence');
     });
   });
 

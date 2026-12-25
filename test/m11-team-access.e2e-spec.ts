@@ -143,6 +143,11 @@ describe('M11 team invites and manager access (e2e)', () => {
       await f.http().post('/team/invites/accept').set('Authorization', `Bearer ${await f.tokenFor(stranger)}`).send({ code }).expect(403);
       const accepted = await f.http().post('/team/invites/accept').set('Authorization', `Bearer ${await f.tokenFor(staffUser)}`).send({ code }).expect(200);
       expect(accepted.body.property).toMatchObject({ id: property.id, role: PropertyRole.STAFF });
+      // Contract: { property: MyPropertyView } — the same row GET /me/properties returns.
+      expect(Object.keys(accepted.body).sort()).toEqual(['property']);
+      expect(Object.keys(accepted.body.property).sort()).toEqual(['city', 'id', 'isActive', 'name', 'role', 'status', 'submissionRef']);
+      const mine = await f.http().get('/me/properties').set('Authorization', `Bearer ${await f.tokenFor(staffUser)}`).expect(200);
+      expect(mine.body).toContainEqual(accepted.body.property);
 
       const second = await invite(property, ownerToken, randomPhone());
       const revoked = await f.http().delete(`/owner/properties/${property.id}/team/invites/${second.invite.id}`).set('Authorization', `Bearer ${ownerToken}`).expect(200);
