@@ -178,10 +178,35 @@ export class BookingsService {
     return previewPrices(input, cfg, cfg.commissionPct);
   }
 
+  /**
+   * GET /pricing/commission — what the platform keeps on app bookings: the
+   * hotel's own rate when the super admin set one, otherwise the default.
+   */
+  async commissionFor(
+    user: { id: string; globalRole: GlobalRole },
+    propertyId?: string,
+  ): Promise<{ commissionPct: number; defaultPct: number; isHotelRate: boolean; walkInCommissionPct: number }> {
+    const cfg = await this.pricing.getConfig();
+    let hotelCfg = cfg;
+    if (propertyId) {
+      const { property, membership } = await this.access.context(user.id, propertyId);
+      const admin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
+      if (!property) throw new NotFoundException('Property not found');
+      if (!admin && property.ownerId !== user.id && !membership) throw new ForbiddenException('Not your property');
+      hotelCfg = this.pricing.forProperty(cfg, property);
+    }
+    return {
+      commissionPct: hotelCfg.commissionPct,
+      defaultPct: cfg.commissionPct,
+      isHotelRate: !!hotelCfg.hotelCommission,
+      walkInCommissionPct: cfg.walkInCommissionPct,
+    };
+  }
+
   /** POST /public/properties/:propertyId/quote */
   async getPublicQuote(propertyId: string, roomTypeId: string, hours: number, checkInAt?: string): Promise<PublicQuoteView> {
     const { property, roomType } = await this.findBookable(propertyId, roomTypeId);
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const limits = this.limitsFor(property, roomType, cfg);
     const problem = stayLengthProblem(hours, limits);
     if (problem) throw new BadRequestException(problem);
@@ -250,7 +275,7 @@ export class BookingsService {
       throw new BadRequestException('This property has not configured a booking policy.');
     }
 
-    const cfg = await this.pricing.getConfig();
+    const cfg = await this.pricing.configFor(property);
     const minHours = hotelMinHours(property, cfg.minBookingHours);
     const durationHours = this.resolveDurationHours(dto, minHours);
     this.assertBookingTypeAllowed(durationHours, property.bookingPolicy);

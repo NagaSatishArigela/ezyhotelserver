@@ -26,11 +26,11 @@ export class CreatePriceRuleDto {
   @IsIn(['percent', 'fixed'])
   mode: 'percent' | 'fixed';
 
-  @ApiPropertyOptional({ description: 'percent mode: -50 to 50, not 0' })
+  @ApiPropertyOptional({ description: "percent mode: one of the super admin's ready-made increases" })
   @IsOptional()
   @IsInt()
-  @Min(-50)
-  @Max(50)
+  @Min(1)
+  @Max(100)
   percent?: number | null;
 
   @ApiPropertyOptional({ description: 'fixed mode: festival hourly price in paise' })
@@ -57,17 +57,44 @@ export class UpdatePriceRuleDto {
   @IsOptional() @Matches(DATE) startsOn?: string;
   @IsOptional() @Matches(DATE) endsOn?: string;
   @IsOptional() @IsIn(['percent', 'fixed']) mode?: 'percent' | 'fixed';
-  @IsOptional() @IsInt() @Min(-50) @Max(50) percent?: number | null;
+  @IsOptional() @IsInt() @Min(1) @Max(100) percent?: number | null;
   @IsOptional() @IsInt() @Min(100) hourlyRatePaise?: number | null;
   @IsOptional() @IsInt() @Min(100) fulldayRatePaise?: number | null;
   @IsOptional() @IsBoolean() isActive?: boolean;
 }
 
 export class EnablePresetDto {
-  @ApiPropertyOptional({ default: 20, description: 'Percent above normal, 1 to 50' })
+  @ApiPropertyOptional({ description: "One of the super admin's ready-made increases; default the smallest" })
   @IsOptional()
   @IsInt()
-  @Min(-50)
-  @Max(50)
+  @Min(1)
+  @Max(100)
   percent?: number;
+}
+
+export class CreateFestivalDateDto {
+  @ApiProperty({ example: 'Diwali 2028' })
+  @IsString()
+  @Length(2, 80)
+  name: string;
+
+  @ApiProperty({ example: '2028-10-16', description: 'IST date, included' })
+  @Matches(DATE)
+  startsOn: string;
+
+  @ApiProperty({ example: '2028-10-19', description: 'IST date, included' })
+  @Matches(DATE)
+  endsOn: string;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+}
+
+export class UpdateFestivalDateDto {
+  @IsOptional() @IsString() @Length(2, 80) name?: string;
+  @IsOptional() @Matches(DATE) startsOn?: string;
+  @IsOptional() @Matches(DATE) endsOn?: string;
+  @IsOptional() @IsBoolean() isActive?: boolean;
 }

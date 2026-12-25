@@ -267,6 +267,10 @@ model Property {
   defaultCheckoutTime String?  @map("default_checkout_time") @db.VarChar(5)
   seatingCapacity     Int?     @map("seating_capacity")
 
+  // Platform commission for this hotel's app bookings, set by the super admin.
+  // Null = the platform default (PlatformSettings.commissionPct).
+  commissionPctOverride Decimal? @map("commission_pct_override") @db.Decimal(5, 2)
+
   // --- M11: per-hour pricing, desk and house settings ---
   // Minutes the room stays blocked after every check-out for cleaning.
   cleaningBufferMinutes Int     @default(30) @map("cleaning_buffer_minutes")
@@ -331,6 +335,24 @@ model RoomType {
   @@index([propertyId])
   @@map("room_types")
   @@schema("properties")
+}
+
+// Festival dates the super admin keeps for every hotel. Owners switch one on
+// for their hotel, which makes a PriceRule with presetKey = key. IST dates,
+// both included.
+model FestivalDate {
+  id        String   @id @default(uuid()) @db.Uuid
+  key       String   @unique @db.VarChar(40)
+  name      String   @db.VarChar(80)
+  startsOn  DateTime @map("starts_on") @db.Date
+  endsOn    DateTime @map("ends_on") @db.Date
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([endsOn])
+  @@map("festival_dates")
+  @@schema("platform")
 }
 
 // Festival pricing: dated price rules the owner sets ahead of time. Dates
@@ -1295,6 +1317,10 @@ model PlatformSettings {
   // charged_amount: test the per-day amount actually charged
   gstHourlyBasis          String   @default("room_day_price") @map("gst_hourly_basis") @db.VarChar(20)
   walkInCommissionPct     Decimal  @default(0.00) @map("walk_in_commission_pct") @db.Decimal(5, 2)
+  // Festival prices: the most a festival price may be above normal, and the
+  // ready-made increases owners pick from (percent, each at most the limit).
+  festivalMaxRaisePct     Int      @default(50) @map("festival_max_raise_pct")
+  festivalPresetPercents  Int[]    @default([10, 20, 30]) @map("festival_preset_percents")
   updatedAt               DateTime @updatedAt @map("updated_at")
   updatedBy               String?  @map("updated_by") @db.Uuid
 

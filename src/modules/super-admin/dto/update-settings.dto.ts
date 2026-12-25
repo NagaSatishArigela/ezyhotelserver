@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsNumber, IsOptional, Max, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsInt, IsNumber, IsOptional, Max, Min } from 'class-validator';
 
 export const GST_HOURLY_BASIS_VALUES = ['room_day_price', 'charged_amount'] as const;
 
@@ -115,4 +115,22 @@ export class UpdateSettingsDto {
   // collected. Raise this cap together with the payout netting.
   @Max(0, { message: 'walkInCommissionPct must stay 0 until payouts can net walk-in commission.' })
   walkInCommissionPct?: number;
+
+  /** Festival prices: the most a festival price may be above normal (percent). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  festivalMaxRaisePct?: number;
+
+  /** Festival prices: the ready-made increases owners pick from (0 to 6, each 1 to the limit). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(6)
+  @ArrayUnique()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  @Max(100, { each: true })
+  festivalPresetPercents?: number[];
 }

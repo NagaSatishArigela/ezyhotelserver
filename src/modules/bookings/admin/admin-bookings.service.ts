@@ -559,6 +559,7 @@ export class AdminBookingsService {
       this.pricing.getConfig(),
     ]);
     if (!property || !roomType) throw new NotFoundException('Booking not found');
+    const hotelCfg = this.pricing.forProperty(cfg, property);
 
     const newTotal = booking.durationHours + hours;
     const maxHours = cfg.maxStayDays * HOURS_PER_DAY;
@@ -575,7 +576,7 @@ export class AdminBookingsService {
     let quote: ExtensionQuote;
     try {
       quote = this.pricing.extensionWith(
-        cfg,
+        hotelCfg,
         extensionRates(booking, roomType),
         booking.durationHours,
         hours,

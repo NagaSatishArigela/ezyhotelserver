@@ -1,7 +1,7 @@
-import { FESTIVAL_PRESETS, upcomingPresets } from '../festival-presets';
 import { quote } from '../pricing';
 import {
   PriceRuleLike,
+  percentList,
   festivalRoom,
   fixedPriceProblems,
   istDate,
@@ -78,6 +78,10 @@ describe('festivalRoom', () => {
     expect(festivalRoom(room, fixed, rules)).toEqual({ hourlyRatePaise: 45_000, fulldayRatePaise: 300_000 });
   });
 
+  it("follows the super admin's limit when it is lower", () => {
+    expect(festivalRoom(room, rule({ percent: 30 }), rules, 25)).toEqual({ hourlyRatePaise: 37_500, fulldayRatePaise: 250_000 });
+  });
+
   it('keeps the hourly price inside the platform range', () => {
     const cheap = { hourlyRatePaise: 12_000, fulldayRatePaise: 60_000 };
     expect(festivalRoom(cheap, rule({ percent: -50 }), rules).hourlyRatePaise).toBe(10_000);
@@ -118,11 +122,24 @@ describe('ruleProblems', () => {
     expect(ruleProblems({ ...ok, endsOn: '2027-12-31' })).toContain('A festival price can cover at most 31 days.');
   });
 
-  it('checks the percent', () => {
-    expect(ruleProblems({ ...ok, percent: 51 })).toContain('A festival price can be at most 50% above normal.');
-    expect(ruleProblems({ ...ok, percent: -60 })).toContain('A festival price can be at most 50% below normal.');
-    expect(ruleProblems({ ...ok, percent: 0 })).toContain('Choose a whole percent other than 0.');
-    expect(ruleProblems({ ...ok, percent: 12.5 })).toContain('Choose a whole percent other than 0.');
+  it("takes only the super admin's ready-made increases", () => {
+    expect(ruleProblems({ ...ok, percent: 25 })).toContain(
+      'Pick one of the ready-made increases: 10%, 20% or 30%. Or set your own prices for one room type.',
+    );
+    expect(ruleProblems({ ...ok, percent: 25 }, { maxRaisePct: 40, presetPercents: [15, 25] })).toEqual([]);
+    // A ready-made increase above the limit is not offered.
+    expect(ruleProblems({ ...ok, percent: 60 }, { maxRaisePct: 50, presetPercents: [10, 60] })).toContain(
+      'Pick one of the ready-made increases: 10%. Or set your own prices for one room type.',
+    );
+    expect(ruleProblems({ ...ok, percent: 10 }, { maxRaisePct: 50, presetPercents: [] })).toContain(
+      'There are no ready-made increases yet. Set your own prices for one room type.',
+    );
+  });
+
+  it('lists percents in words', () => {
+    expect(percentList([10])).toBe('10%');
+    expect(percentList([10, 20])).toBe('10% or 20%');
+    expect(percentList([10, 20, 30])).toBe('10%, 20% or 30%');
   });
 
   it('checks fixed prices', () => {
@@ -141,6 +158,11 @@ describe('fixedPriceProblems', () => {
     expect(fixedPriceProblems(room, 45_100, null)).toContain('A festival price can be at most 50% above normal.');
   });
 
+  it("follows the super admin's limit", () => {
+    expect(fixedPriceProblems(room, 39_000, null, 30)).toEqual([]);
+    expect(fixedPriceProblems(room, 39_100, null, 30)).toContain('A festival price can be at most 30% above normal.');
+  });
+
   it('stops a price the room does not sell', () => {
     expect(fixedPriceProblems({ hourlyRatePaise: null, fulldayRatePaise: 200_000 }, 30_000, null)).toContain(
       'This room type has no hourly price to change.',
@@ -152,27 +174,5 @@ describe('rangesOverlap', () => {
   it('counts a shared end day as overlap', () => {
     expect(rangesOverlap({ startsOn: '2027-01-01', endsOn: '2027-01-05' }, { startsOn: '2027-01-05', endsOn: '2027-01-07' })).toBe(true);
     expect(rangesOverlap({ startsOn: '2027-01-01', endsOn: '2027-01-04' }, { startsOn: '2027-01-05', endsOn: '2027-01-07' })).toBe(false);
-  });
-});
-
-describe('festival presets', () => {
-  it('has unique keys and sound dates within 31 days', () => {
-    expect(new Set(FESTIVAL_PRESETS.map((p) => p.key)).size).toBe(FESTIVAL_PRESETS.length);
-    for (const p of FESTIVAL_PRESETS) {
-      expect(ruleProblems({ startsOn: p.startsOn, endsOn: p.endsOn, mode: 'percent', percent: 20 })).toEqual([]);
-      expect(p.key.length).toBeLessThanOrEqual(40);
-    }
-  });
-
-  it('do not overlap each other', () => {
-    const sorted = [...FESTIVAL_PRESETS].sort((a, b) => a.startsOn.localeCompare(b.startsOn));
-    for (let i = 1; i < sorted.length; i++) expect(rangesOverlap(sorted[i - 1], sorted[i])).toBe(false);
-  });
-
-  it('lists only festivals that have not passed', () => {
-    const keys = upcomingPresets('2027-03-22').map((p) => p.key);
-    expect(keys).not.toContain('eid-ul-fitr-2027');
-    expect(keys).toContain('holi-2027');
-    expect(keys).toContain('diwali-2027');
   });
 });

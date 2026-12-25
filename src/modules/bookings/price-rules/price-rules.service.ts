@@ -2,10 +2,11 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { PriceRule, Prisma, RoomType } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { roomTypeName } from '../../desk/desk-rules';
-import { DEFAULT_PRESET_PERCENT, FESTIVAL_PRESETS, upcomingPresets } from '../pricing/festival-presets';
-import { PricingService } from '../pricing/pricing.service';
+import { PricingConfig, PricingService } from '../pricing/pricing.service';
+import { FestivalDatesService } from './festival-dates.service';
 import { validateRates } from '../pricing/pricing';
 import {
+  FestivalLimits,
   PriceRuleLike,
   dateOnly,
   festivalRoom,
@@ -24,25 +25,29 @@ export class PriceRulesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly pricing: PricingService,
+    private readonly festivals: FestivalDatesService,
   ) {}
 
   /** Rules (with each room type's normal and festival prices) and the ready-made festivals. */
   async list(propertyId: string) {
-    const [rules, roomTypes, cfg] = await Promise.all([
+    const today = istDate(new Date());
+    const [rules, roomTypes, cfg, festivals] = await Promise.all([
       this.prisma.priceRule.findMany({ where: { propertyId }, orderBy: [{ startsOn: 'asc' }, { createdAt: 'asc' }] }),
       this.roomTypes(propertyId),
       this.pricing.getConfig(),
+      this.festivals.upcoming(today),
     ]);
-    const today = istDate(new Date());
+    const limits = this.limits(cfg);
     const views = rules.map((r) => this.view(r, roomTypes, cfg));
-    const presets = upcomingPresets(today).map((p) => {
+    const presets = festivals.map((p) => {
       const rule = rules.find((r) => r.presetKey === p.key);
-      return { ...p, ruleId: rule?.id ?? null, enabled: !!rule && rule.isActive };
+      return { key: p.key, name: p.name, startsOn: p.startsOn, endsOn: p.endsOn, ruleId: rule?.id ?? null, enabled: !!rule && rule.isActive };
     });
     return {
       today,
-      maxRaisePct: 50,
-      defaultPresetPercent: DEFAULT_PRESET_PERCENT,
+      maxRaisePct: limits.maxRaisePct,
+      presetPercents: limits.presetPercents,
+      defaultPresetPercent: limits.presetPercents[0] ?? null,
       rules: views,
       presets,
       roomTypes: roomTypes.map((rt) => ({
@@ -113,9 +118,14 @@ export class PriceRulesService {
 
   /** Switch a ready-made festival on: a rule for every room type, editable afterwards. */
   async enablePreset(propertyId: string, key: string, percent: number | undefined, userId: string) {
-    const preset = FESTIVAL_PRESETS.find((p) => p.key === key);
-    if (!preset) throw new NotFoundException('Festival not found');
+    const preset = await this.festivals.byKey(key);
+    if (!preset || !preset.isActive) throw new NotFoundException('Festival not found');
     if (preset.endsOn < istDate(new Date())) throw new BadRequestException('This festival has already passed.');
+    const limits = this.limits(await this.pricing.getConfig());
+    const firstPercent = limits.presetPercents[0];
+    if (percent === undefined && firstPercent === undefined) {
+      throw new BadRequestException('There are no ready-made increases yet. Add your own festival price instead.');
+    }
     const existing = await this.prisma.priceRule.findFirst({ where: { propertyId, presetKey: key } });
     if (existing) {
       if (existing.isActive && percent === undefined) return this.viewOne(existing);
@@ -130,7 +140,7 @@ export class PriceRulesService {
       startsOn: preset.startsOn,
       endsOn: preset.endsOn,
       mode: 'percent',
-      percent: percent ?? DEFAULT_PRESET_PERCENT,
+      percent: percent ?? firstPercent,
       hourlyRatePaise: null,
       fulldayRatePaise: null,
       isActive: true,
@@ -157,8 +167,17 @@ export class PriceRulesService {
 
   // ─── helpers ──────────────────────────────────────────────────────────────
 
+  private limits(cfg: Pick<PricingConfig, 'festivalMaxRaisePct' | 'festivalPresetPercents'>): FestivalLimits {
+    return {
+      maxRaisePct: cfg.festivalMaxRaisePct,
+      presetPercents: cfg.festivalPresetPercents.filter((p) => p <= cfg.festivalMaxRaisePct),
+    };
+  }
+
   private async check(propertyId: string, input: RuleInput, selfId: string | null): Promise<void> {
-    const errors = ruleProblems(input);
+    const cfg = await this.pricing.getConfig();
+    const limits = this.limits(cfg);
+    const errors = ruleProblems(input, limits);
     if (errors.length === 0 && input.endsOn < istDate(new Date()) && input.isActive) {
       errors.push('The dates have already passed.');
     }
@@ -167,9 +186,8 @@ export class PriceRulesService {
       const rt = roomTypes.find((r) => r.id === input.roomTypeId);
       if (!rt) errors.push('Room type not found in this hotel.');
       else if (input.mode === 'fixed') {
-        errors.push(...fixedPriceProblems(rt, input.hourlyRatePaise, input.fulldayRatePaise));
-        const cfg = await this.pricing.getConfig();
-        const f = festivalRoom(rt, { id: 'x', ...input }, null);
+        errors.push(...fixedPriceProblems(rt, input.hourlyRatePaise, input.fulldayRatePaise, limits.maxRaisePct));
+        const f = festivalRoom(rt, { id: 'x', ...input }, null, limits.maxRaisePct);
         errors.push(...validateRates(f.hourlyRatePaise, f.fulldayRatePaise, cfg));
       }
     }
@@ -217,7 +235,7 @@ export class PriceRulesService {
     return this.view(row, roomTypes, cfg);
   }
 
-  private view(row: PriceRule, roomTypes: RoomType[], cfg: Parameters<typeof festivalRoom>[2]) {
+  private view(row: PriceRule, roomTypes: RoomType[], cfg: PricingConfig) {
     const rule: PriceRuleLike = {
       id: row.id,
       name: row.name,
@@ -236,7 +254,7 @@ export class PriceRulesService {
       presetKey: row.presetKey,
       roomTypeName: row.roomTypeId ? roomTypeName(covered[0]?.type ?? 'standard') : null,
       prices: covered.map((rt) => {
-        const f = festivalRoom(rt, rule, cfg);
+        const f = festivalRoom(rt, rule, cfg, cfg.festivalMaxRaisePct);
         return {
           roomTypeId: rt.id,
           name: roomTypeName(rt.type),

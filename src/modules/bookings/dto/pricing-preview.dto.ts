@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, Max, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
 
 /** POST /pricing/preview — owner price editor preview (paise). */
 export class PricingPreviewDto {
@@ -30,4 +30,11 @@ export class PricingPreviewDto {
   @IsOptional()
   @IsIn([1, 2, 3])
   minBookingHours?: number;
+}
+
+export class CommissionQueryDto {
+  /** A hotel the caller owns, runs or applied for; leave out for the platform default. */
+  @IsOptional()
+  @IsUUID()
+  propertyId?: string;
 }

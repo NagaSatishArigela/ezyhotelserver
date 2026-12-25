@@ -1,5 +1,5 @@
 import { INestApplication } from '@nestjs/common';
-import { PropertyRole, Property, RoomType } from '@prisma/client';
+import { GlobalRole, PropertyRole, Property, RoomType } from '@prisma/client';
 import { createTestApp } from './utils/test-app';
 import { resetDatabase } from './utils/reset-database';
 import { M11Fixtures, errMsg, istAt, istDatePlus } from './utils/m11-fixtures';
@@ -24,6 +24,7 @@ describe('Festival prices (e2e)', () => {
 
   beforeEach(async () => {
     await resetDatabase(f.prisma);
+    await f.prisma.festivalDate.deleteMany({});
     await f.resetPlatformSettings();
     f.resetCounters();
   });
@@ -37,6 +38,10 @@ describe('Festival prices (e2e)', () => {
   }
 
   const rulesUrl = (p: Property) => `/owner/properties/${p.id}/price-rules`;
+
+  async function superAdmin() {
+    return f.tokenFor(await f.createUser({ globalRole: GlobalRole.SUPER_ADMIN }));
+  }
 
   function addRule(token: string, p: Property, body: Record<string, unknown>) {
     return f.http().post(rulesUrl(p)).set('Authorization', `Bearer ${token}`).send(body);
@@ -85,16 +90,16 @@ describe('Festival prices (e2e)', () => {
     expect(row.pricingSnapshot).toMatchObject({ hourlyRatePaise: 24_000, priceRule: { name: 'Diwali' } });
 
     // Changing the rule later doesn't touch the booking.
-    await f.http().patch(`${rulesUrl(property)}/${created.body.id}`).set('Authorization', `Bearer ${ownerToken}`).send({ percent: 40 }).expect(200);
+    await f.http().patch(`${rulesUrl(property)}/${created.body.id}`).set('Authorization', `Bearer ${ownerToken}`).send({ percent: 30 }).expect(200);
     row = await f.prisma.booking.findUniqueOrThrow({ where: { id } });
     expect(row.baseAmountPaise).toBe(72_000);
-    expect((await quote(property, room, 3, istAt(day, 10)).expect(200)).body.basePaise).toBe(84_000);
+    expect((await quote(property, room, 3, istAt(day, 10)).expect(200)).body.basePaise).toBe(78_000);
   });
 
   it('refuses more than 50% above normal, past dates, overlaps and fixed prices above the limit', async () => {
     const { property, room, ownerToken } = await world();
     const day = istDatePlus(5);
-    expect(errMsg(await addRule(ownerToken, property, { name: 'Too much', startsOn: day, endsOn: day, mode: 'percent', percent: 60 }).expect(400))).toMatch(/50/);
+    expect(errMsg(await addRule(ownerToken, property, { name: 'Too much', startsOn: day, endsOn: day, mode: 'percent', percent: 25 }).expect(400))).toMatch(/ready-made increases: 10%, 20% or 30%/);
     expect(errMsg(await addRule(ownerToken, property, { name: 'Gone', startsOn: istDatePlus(-3), endsOn: istDatePlus(-2), mode: 'percent', percent: 10 }).expect(400))).toMatch(/already passed/);
     expect(
       errMsg(
@@ -130,22 +135,86 @@ describe('Festival prices (e2e)', () => {
 
   it('switches a ready-made festival on and off', async () => {
     const { property, ownerToken } = await world();
-    const list = await f.http().get(rulesUrl(property)).set('Authorization', `Bearer ${ownerToken}`).expect(200);
-    const preset = list.body.presets.find((p: { key: string }) => p.key === 'diwali-2027');
-    expect(preset).toMatchObject({ name: 'Diwali 2027', startsOn: '2027-10-27', endsOn: '2027-10-31', enabled: false });
+    const admin = await superAdmin();
+    const startsOn = istDatePlus(20);
+    const endsOn = istDatePlus(22);
+    const fest = await f.http().post('/super-admin/festival-dates').set('Authorization', `Bearer ${admin}`)
+      .send({ name: 'Test Festival 2027', startsOn, endsOn }).expect(201);
+    expect(fest.body).toMatchObject({ key: 'test-festival-2027', name: 'Test Festival 2027', startsOn, endsOn, isActive: true });
+    // A past festival is not offered to owners.
+    await f.prisma.festivalDate.create({ data: { key: 'gone', name: 'Gone', startsOn: new Date('2026-01-01'), endsOn: new Date('2026-01-02') } });
 
-    const on = await f.http().put(`${rulesUrl(property)}/presets/diwali-2027`).set('Authorization', `Bearer ${ownerToken}`).send({}).expect(200);
-    expect(on.body).toMatchObject({ name: 'Diwali 2027', mode: 'percent', percent: 20, roomTypeId: null, presetKey: 'diwali-2027' });
-    // Switching on again is harmless; a new percent updates it.
-    const again = await f.http().put(`${rulesUrl(property)}/presets/diwali-2027`).set('Authorization', `Bearer ${ownerToken}`).send({ percent: 30 }).expect(200);
+    const list = await f.http().get(rulesUrl(property)).set('Authorization', `Bearer ${ownerToken}`).expect(200);
+    expect(list.body).toMatchObject({ maxRaisePct: 50, presetPercents: [10, 20, 30], defaultPresetPercent: 10 });
+    expect(list.body.presets.map((p: { key: string }) => p.key)).toEqual(['test-festival-2027']);
+    expect(list.body.presets[0]).toMatchObject({ startsOn, endsOn, enabled: false });
+
+    const url = `${rulesUrl(property)}/presets/test-festival-2027`;
+    const on = await f.http().put(url).set('Authorization', `Bearer ${ownerToken}`).send({}).expect(200);
+    expect(on.body).toMatchObject({ name: 'Test Festival 2027', mode: 'percent', percent: 10, roomTypeId: null, presetKey: 'test-festival-2027' });
+    // Switching on again is harmless; a ready-made percent updates it, any other is refused.
+    const again = await f.http().put(url).set('Authorization', `Bearer ${ownerToken}`).send({ percent: 30 }).expect(200);
     expect(again.body).toMatchObject({ id: on.body.id, percent: 30 });
+    await f.http().put(url).set('Authorization', `Bearer ${ownerToken}`).send({ percent: 25 }).expect(400);
 
     const after = await f.http().get(rulesUrl(property)).set('Authorization', `Bearer ${ownerToken}`).expect(200);
-    expect(after.body.presets.find((p: { key: string }) => p.key === 'diwali-2027')).toMatchObject({ enabled: true, ruleId: on.body.id });
+    expect(after.body.presets[0]).toMatchObject({ enabled: true, ruleId: on.body.id });
     expect(after.body.rules).toHaveLength(1);
 
-    await f.http().delete(`${rulesUrl(property)}/presets/diwali-2027`).set('Authorization', `Bearer ${ownerToken}`).expect(200);
+    await f.http().delete(url).set('Authorization', `Bearer ${ownerToken}`).expect(200);
     expect((await f.http().get(rulesUrl(property)).set('Authorization', `Bearer ${ownerToken}`).expect(200)).body.rules).toHaveLength(0);
     await f.http().put(`${rulesUrl(property)}/presets/no-such-festival`).set('Authorization', `Bearer ${ownerToken}`).send({}).expect(404);
+  });
+
+  it("follows the super admin's ready-made increases and limit", async () => {
+    const { property, room, ownerToken } = await world();
+    const admin = await superAdmin();
+    const day = istDatePlus(6);
+
+    // Owners and admins can't change festival settings or dates.
+    await f.http().patch('/super-admin/settings').set('Authorization', `Bearer ${ownerToken}`).send({ festivalMaxRaisePct: 90 }).expect(403);
+    await f.http().post('/super-admin/festival-dates').set('Authorization', `Bearer ${ownerToken}`).send({ name: 'X', startsOn: day, endsOn: day }).expect(403);
+
+    // A ready-made increase above the limit is refused.
+    expect(errMsg(await f.http().patch('/super-admin/settings').set('Authorization', `Bearer ${admin}`)
+      .send({ festivalMaxRaisePct: 30, festivalPresetPercents: [15, 40] }).expect(400))).toMatch(/above the 30% limit \(40%\)/);
+    const saved = await f.http().patch('/super-admin/settings').set('Authorization', `Bearer ${admin}`)
+      .send({ festivalMaxRaisePct: 30, festivalPresetPercents: [25, 15] }).expect(200);
+    expect(saved.body).toMatchObject({ festivalMaxRaisePct: 30, festivalPresetPercents: [15, 25] });
+
+    await addRule(ownerToken, property, { name: 'Old 20', startsOn: day, endsOn: day, mode: 'percent', percent: 20 }).expect(400);
+    await addRule(ownerToken, property, { name: 'Ready 25', startsOn: day, endsOn: day, mode: 'percent', percent: 25 }).expect(201);
+    expect((await quote(property, room, 3, istAt(day, 10)).expect(200)).body.basePaise).toBe(75_000);
+
+    // The owner's own price must stay within the new 30% limit (₹200 → at most ₹260),
+    // and the day price must still be at least 4× the hourly price (₹1,000 → ₹250 an hour).
+    const other = istDatePlus(8);
+    expect(errMsg(await addRule(ownerToken, property, { name: 'Own', roomTypeId: room.id, startsOn: other, endsOn: other, mode: 'fixed', hourlyRatePaise: 27_000 }).expect(400)))
+      .toMatch(/at most 30% above normal/);
+    await addRule(ownerToken, property, { name: 'Own', roomTypeId: room.id, startsOn: other, endsOn: other, mode: 'fixed', hourlyRatePaise: 25_000 }).expect(201);
+
+    // Lowering the limit later caps prices already set.
+    await f.http().patch('/super-admin/settings').set('Authorization', `Bearer ${admin}`).send({ festivalMaxRaisePct: 20, festivalPresetPercents: [10] }).expect(200);
+    expect((await quote(property, room, 3, istAt(day, 10)).expect(200)).body.basePaise).toBe(72_000);
+  });
+
+  it('lets the super admin edit and remove festival dates', async () => {
+    const admin = await superAdmin();
+    const d1 = istDatePlus(30);
+    const created = await f.http().post('/super-admin/festival-dates').set('Authorization', `Bearer ${admin}`)
+      .send({ name: 'Bonalu', startsOn: d1, endsOn: d1 }).expect(201);
+    const dupe = await f.http().post('/super-admin/festival-dates').set('Authorization', `Bearer ${admin}`)
+      .send({ name: 'Bonalu', startsOn: d1, endsOn: d1 }).expect(201);
+    expect(dupe.body.key).toBe('bonalu-2');
+    expect(errMsg(await f.http().post('/super-admin/festival-dates').set('Authorization', `Bearer ${admin}`)
+      .send({ name: 'Backwards', startsOn: istDatePlus(5), endsOn: istDatePlus(4) }).expect(400))).toMatch(/end date/);
+
+    const edited = await f.http().patch(`/super-admin/festival-dates/${created.body.id}`).set('Authorization', `Bearer ${admin}`)
+      .send({ endsOn: istDatePlus(31), isActive: false }).expect(200);
+    expect(edited.body).toMatchObject({ endsOn: istDatePlus(31), isActive: false });
+    const all = await f.http().get('/super-admin/festival-dates').set('Authorization', `Bearer ${admin}`).expect(200);
+    expect(all.body.map((x: { key: string }) => x.key).sort()).toEqual(['bonalu', 'bonalu-2']);
+    await f.http().delete(`/super-admin/festival-dates/${dupe.body.id}`).set('Authorization', `Bearer ${admin}`).expect(200);
+    await f.http().delete(`/super-admin/festival-dates/${dupe.body.id}`).set('Authorization', `Bearer ${admin}`).expect(404);
   });
 });
