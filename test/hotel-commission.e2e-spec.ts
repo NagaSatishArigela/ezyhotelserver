@@ -85,4 +85,35 @@ describe('Hotel commission (e2e)', () => {
     await f.http().get('/pricing/commission').query({ propertyId: property.id }).set('Authorization', `Bearer ${stranger}`).expect(403);
     await f.http().get('/pricing/commission').expect(401);
   });
+
+  it('keeps commission out of what guests, managers and staff see', async () => {
+    const { property, room, ownerToken } = await world();
+    const guestOnly = await f.tokenFor(await f.createUser());
+    const manager = await f.createUser();
+    await f.addRole(manager, property, 'MANAGER' as never);
+    const managerToken = await f.tokenFor(manager);
+    const leaks = (body: unknown) => /commission|ownerEarnings/i.test(JSON.stringify(body));
+
+    // Public quote and start times: no commission.
+    const quote = await f.http().post(`/public/properties/${property.id}/quote`).send({ roomTypeId: room.id, hours: 3 }).expect(200);
+    expect(quote.body.totalPaise).toBeGreaterThan(0);
+    expect(leaks(quote.body)).toBe(false);
+    const slots = await f.http().get(`/public/properties/${property.id}/availability`).query({ roomTypeId: room.id, date: istDatePlus(1) }).expect(200);
+    expect(leaks(slots.body)).toBe(false);
+
+    // Price preview: the owner sees commission; a guest and a manager don't.
+    const preview = (token: string) => f.http().post('/pricing/preview').set('Authorization', `Bearer ${token}`)
+      .send({ hourlyRatePaise: 20_000, fulldayRatePaise: 100_000, hours: [3] }).expect(200);
+    expect((await preview(ownerToken)).body.quotes[0]).toHaveProperty('commissionPct');
+    expect(leaks((await preview(guestOnly)).body)).toBe(false);
+    expect(leaks((await preview(managerToken)).body)).toBe(false);
+
+    // Commission rate: the owner only.
+    await f.http().get('/pricing/commission').query({ propertyId: property.id }).set('Authorization', `Bearer ${managerToken}`).expect(403);
+    await f.http().get('/pricing/commission').set('Authorization', `Bearer ${guestOnly}`).expect(403);
+
+    // The desk's walk-in prices show what the guest pays, without commission.
+    const free = await f.http().get(`/owner/properties/${property.id}/desk/free-rooms`).query({ hours: 3 }).set('Authorization', `Bearer ${managerToken}`);
+    if (free.status === 200) expect(leaks(free.body)).toBe(false);
+  });
 });
