@@ -13,6 +13,23 @@ export function publicQuote(q: Quote): PublicQuote {
   return rest;
 }
 
+/** The commission fields, which only the hotel's owner and EzyHotels staff see. */
+export const COMMISSION_FIELDS = ['commissionPct', 'commissionPaise', 'ownerEarningsPaise'] as const;
+
+export type GuestQuote<T> = Omit<T, (typeof COMMISSION_FIELDS)[number] | 'snapshot'>;
+
+/**
+ * A price as guests, the desk and the public see it: no commission or owner
+ * earnings, as on other booking sites (the commission is between the hotel
+ * and EzyHotels).
+ */
+export function withoutCommission<T extends object>(q: T): GuestQuote<T> {
+  const out = { ...q } as Record<string, unknown>;
+  for (const k of COMMISSION_FIELDS) delete out[k];
+  delete out.snapshot;
+  return out as GuestQuote<T>;
+}
+
 export interface PreviewInput {
   hourlyRatePaise?: number | null;
   fulldayRatePaise?: number | null;

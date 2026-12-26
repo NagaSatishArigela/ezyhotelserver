@@ -7,7 +7,6 @@ import { JwtPayload } from '../../auth/interfaces/jwt-payload.interface';
 import { CommissionQueryDto } from '../dto/pricing-preview.dto';
 import { BookingsService } from '../bookings.service';
 import { PricingPreviewDto } from '../dto/pricing-preview.dto';
-import { PreviewResult } from './pricing-preview';
 
 /** Owner price-editor preview (M11). Any signed-in role; reads no property data. */
 @ApiTags('Pricing')
@@ -22,8 +21,8 @@ export class PricingController {
   @ApiOperation({ summary: 'Check rates against the platform rules and preview capped prices' })
   @HttpCode(HttpStatus.OK)
   @Post('preview')
-  preview(@Body() dto: PricingPreviewDto): Promise<PreviewResult> {
-    return this.bookings.previewPricing(dto);
+  preview(@Body() dto: PricingPreviewDto, @CurrentUser() user: JwtPayload) {
+    return this.bookings.previewPricing(dto, user);
   }
 
   @ApiOperation({
