@@ -56,6 +56,7 @@ describe(ComplianceService.name, () => {
     findComplianceDocByProperty: jest.fn(),
     findComplianceDocByGstinHash: jest.fn(),
     upsertComplianceDoc: jest.fn(),
+    setGstRegistered: jest.fn(),
     findDocumentsByProperty: jest.fn(),
     replaceDocuments: jest.fn(),
   };

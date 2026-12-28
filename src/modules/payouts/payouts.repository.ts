@@ -9,10 +9,27 @@ export interface CompletedBookingRow {
   base_amount_paise: bigint;
   platform_fee_paise: bigint;
   refund_amount_paise: bigint;
+  gst_amount_paise: bigint;
+  gst_liability: 'hotel' | 'ezyhotels' | null;
+  tcs_paise: bigint;
+  commission_gst_paise: bigint;
 }
 
+/** One booking in a payout: the hotel's share after commission, TDS, and the GST lines (gst-rules.ts). */
+export interface PayoutLink {
+  bookingId: string;
+  ownerGrossPaise: number;
+  tdsPaise: number;
+  gstToHotelPaise: number;
+  commissionGstPaise: number;
+  tcsPaise: number;
+}
+
+/** What the hotel receives for one booking. */
+export const linkNetPaise = (b: PayoutLink) => b.ownerGrossPaise + b.gstToHotelPaise - b.commissionGstPaise - b.tcsPaise - b.tdsPaise;
+
 export interface PayoutBatchWithItems extends PayoutBatch {
-  items: (PayoutItem & { bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[] })[];
+  items: (PayoutItem & { bookings: PayoutLink[] })[];
 }
 
 export interface OwnerItemRow {
@@ -26,6 +43,9 @@ export interface OwnerItemRow {
   booking_count: number;
   gross_amount_paise: number;
   tds_paise: number;
+  gst_to_hotel_paise: number;
+  commission_gst_paise: number;
+  tcs_paise: number;
   net_amount_paise: number;
   released_at: Date | null;
 }
@@ -36,9 +56,16 @@ export interface OwnerItemRow {
  * camelCase objects used in TypeScript produced all-NULL rows (NOT NULL
  * violation → payout generation failed with a 500).
  */
-export function linkRowsJson(bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[]): string {
+export function linkRowsJson(bookings: PayoutLink[]): string {
   return JSON.stringify(
-    bookings.map((b) => ({ booking_id: b.bookingId, owner_gross_paise: b.ownerGrossPaise, tds_paise: b.tdsPaise })),
+    bookings.map((b) => ({
+      booking_id: b.bookingId,
+      owner_gross_paise: b.ownerGrossPaise,
+      tds_paise: b.tdsPaise,
+      gst_to_hotel_paise: b.gstToHotelPaise,
+      commission_gst_paise: b.commissionGstPaise,
+      tcs_paise: b.tcsPaise,
+    })),
   );
 }
 
@@ -53,7 +80,7 @@ export class PayoutsRepository {
   findBatchWithItems(id: string): Promise<PayoutBatchWithItems | null> {
     return this.prisma.payoutBatch.findUnique({
       where: { id },
-      include: { items: { include: { bookings: { select: { bookingId: true, ownerGrossPaise: true, tdsPaise: true } } } } },
+      include: { items: { include: { bookings: { select: { bookingId: true, ownerGrossPaise: true, tdsPaise: true, gstToHotelPaise: true, commissionGstPaise: true, tcsPaise: true } } } } },
     }) as Promise<PayoutBatchWithItems | null>;
   }
 
@@ -126,6 +153,9 @@ export class PayoutsRepository {
           pi.booking_count,
           pi.gross_amount_paise,
           pi.tds_paise,
+          pi.gst_to_hotel_paise,
+          pi.commission_gst_paise,
+          pi.tcs_paise,
           pi.net_amount_paise,
           pi.released_at
         FROM payouts.payout_items pi
@@ -142,14 +172,14 @@ export class PayoutsRepository {
   async ownerItemDetail(
     batchId: string,
     ownerId: string,
-  ): Promise<(PayoutItem & { batch: PayoutBatch; bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[] }) | null> {
+  ): Promise<(PayoutItem & { batch: PayoutBatch; bookings: PayoutLink[] }) | null> {
     return this.prisma.payoutItem.findFirst({
       where: { batchId, ownerId },
       include: {
         batch: true,
-        bookings: { select: { bookingId: true, ownerGrossPaise: true, tdsPaise: true } },
+        bookings: { select: { bookingId: true, ownerGrossPaise: true, tdsPaise: true, gstToHotelPaise: true, commissionGstPaise: true, tcsPaise: true } },
       },
-    }) as Promise<(PayoutItem & { batch: PayoutBatch; bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[] }) | null>;
+    }) as Promise<(PayoutItem & { batch: PayoutBatch; bookings: PayoutLink[] }) | null>;
   }
 
   /**
@@ -172,7 +202,11 @@ export class PayoutsRepository {
         b.owner_id,
         b.base_amount_paise,
         b.platform_fee_paise,
-        COALESCE(b.refund_amount_paise, 0) AS refund_amount_paise
+        COALESCE(b.refund_amount_paise, 0) AS refund_amount_paise,
+        b.gst_amount_paise,
+        b.gst_liability,
+        b.tcs_paise,
+        b.commission_gst_paise
       FROM bookings.bookings b
       WHERE b.status = 'completed'
         AND b.source = 'app'
@@ -186,13 +220,17 @@ export class PayoutsRepository {
 
   async upsertBatchItems(
     batchId: string,
-    items: { propertyId: string; ownerId: string; bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[] }[],
+    items: { propertyId: string; ownerId: string; bookings: PayoutLink[] }[],
   ): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       for (const item of items) {
-        const grossAmountPaise = item.bookings.reduce((s, b) => s + b.ownerGrossPaise, 0);
-        const tdsPaise = item.bookings.reduce((s, b) => s + b.tdsPaise, 0);
-        const netAmountPaise = grossAmountPaise - tdsPaise;
+        const sum = (f: (b: PayoutLink) => number) => item.bookings.reduce((t, b) => t + f(b), 0);
+        const grossAmountPaise = sum((b) => b.ownerGrossPaise);
+        const tdsPaise = sum((b) => b.tdsPaise);
+        const gstToHotelPaise = sum((b) => b.gstToHotelPaise);
+        const commissionGstPaise = sum((b) => b.commissionGstPaise);
+        const tcsPaise = sum((b) => b.tcsPaise);
+        const netAmountPaise = sum(linkNetPaise);
 
         const pi = await tx.payoutItem.upsert({
           where: { batchId_propertyId: { batchId, propertyId: item.propertyId } },
@@ -203,21 +241,29 @@ export class PayoutsRepository {
             bookingCount: item.bookings.length,
             grossAmountPaise,
             tdsPaise,
+            gstToHotelPaise,
+            commissionGstPaise,
+            tcsPaise,
             netAmountPaise,
           },
           update: {
             bookingCount: { increment: item.bookings.length },
             grossAmountPaise: { increment: grossAmountPaise },
             tdsPaise: { increment: tdsPaise },
+            gstToHotelPaise: { increment: gstToHotelPaise },
+            commissionGstPaise: { increment: commissionGstPaise },
+            tcsPaise: { increment: tcsPaise },
             netAmountPaise: { increment: netAmountPaise },
           },
         });
 
         await tx.$executeRaw`
-          INSERT INTO payouts.payout_booking_links (id, payout_item_id, booking_id, owner_gross_paise, tds_paise)
-          SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise
+          INSERT INTO payouts.payout_booking_links
+            (id, payout_item_id, booking_id, owner_gross_paise, tds_paise, gst_to_hotel_paise, commission_gst_paise, tcs_paise)
+          SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise,
+                 b.gst_to_hotel_paise, b.commission_gst_paise, b.tcs_paise
           FROM jsonb_to_recordset(${linkRowsJson(item.bookings)}::jsonb)
-            AS b(booking_id text, owner_gross_paise int, tds_paise int)
+            AS b(booking_id text, owner_gross_paise int, tds_paise int, gst_to_hotel_paise int, commission_gst_paise int, tcs_paise int)
           ON CONFLICT (booking_id) DO NOTHING
         `;
       }
@@ -229,7 +275,7 @@ export class PayoutsRepository {
     batchRef: string,
     cycleStartAt: Date,
     cycleEndAt: Date,
-    items: { propertyId: string; ownerId: string; bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[] }[],
+    items: { propertyId: string; ownerId: string; bookings: PayoutLink[] }[],
     totalGrossPaise: number,
     totalTdsPaise: number,
     totalNetPaise: number,
@@ -240,9 +286,13 @@ export class PayoutsRepository {
       });
 
       for (const item of items) {
-        const grossAmountPaise = item.bookings.reduce((s, b) => s + b.ownerGrossPaise, 0);
-        const tdsPaise = item.bookings.reduce((s, b) => s + b.tdsPaise, 0);
-        const netAmountPaise = grossAmountPaise - tdsPaise;
+        const sum = (f: (b: PayoutLink) => number) => item.bookings.reduce((t, b) => t + f(b), 0);
+        const grossAmountPaise = sum((b) => b.ownerGrossPaise);
+        const tdsPaise = sum((b) => b.tdsPaise);
+        const gstToHotelPaise = sum((b) => b.gstToHotelPaise);
+        const commissionGstPaise = sum((b) => b.commissionGstPaise);
+        const tcsPaise = sum((b) => b.tcsPaise);
+        const netAmountPaise = sum(linkNetPaise);
 
         const pi = await tx.payoutItem.upsert({
           where: { batchId_propertyId: { batchId: batch.id, propertyId: item.propertyId } },
@@ -253,21 +303,29 @@ export class PayoutsRepository {
             bookingCount: item.bookings.length,
             grossAmountPaise,
             tdsPaise,
+            gstToHotelPaise,
+            commissionGstPaise,
+            tcsPaise,
             netAmountPaise,
           },
           update: {
             bookingCount: { increment: item.bookings.length },
             grossAmountPaise: { increment: grossAmountPaise },
             tdsPaise: { increment: tdsPaise },
+            gstToHotelPaise: { increment: gstToHotelPaise },
+            commissionGstPaise: { increment: commissionGstPaise },
+            tcsPaise: { increment: tcsPaise },
             netAmountPaise: { increment: netAmountPaise },
           },
         });
 
         await tx.$executeRaw`
-          INSERT INTO payouts.payout_booking_links (id, payout_item_id, booking_id, owner_gross_paise, tds_paise)
-          SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise
+          INSERT INTO payouts.payout_booking_links
+            (id, payout_item_id, booking_id, owner_gross_paise, tds_paise, gst_to_hotel_paise, commission_gst_paise, tcs_paise)
+          SELECT gen_random_uuid(), ${pi.id}::uuid, b.booking_id::uuid, b.owner_gross_paise, b.tds_paise,
+                 b.gst_to_hotel_paise, b.commission_gst_paise, b.tcs_paise
           FROM jsonb_to_recordset(${linkRowsJson(item.bookings)}::jsonb)
-            AS b(booking_id text, owner_gross_paise int, tds_paise int)
+            AS b(booking_id text, owner_gross_paise int, tds_paise int, gst_to_hotel_paise int, commission_gst_paise int, tcs_paise int)
           ON CONFLICT (booking_id) DO NOTHING
         `;
       }

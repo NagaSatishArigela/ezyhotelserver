@@ -47,6 +47,8 @@ import { CheckInDto } from './dto/check-in.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { ownGuestView } from './booking-views';
 import { HOURS_PER_DAY, PricingError, Quote } from './pricing/pricing';
+import { bookingTaxColumns } from '../finance/booking-tax-columns';
+import { bookingTaxes } from '../finance/gst-rules';
 import { GuestQuote, PreviewInput, PreviewResult, PublicQuote, previewPrices, withoutCommission } from './pricing/pricing-preview';
 import { PricingConfig, PricingService } from './pricing/pricing.service';
 
@@ -378,6 +380,9 @@ export class BookingsService {
           baseAmountPaise: q.basePaise,
           gstAmountPaise: q.gstPaise,
           platformFeePaise: q.commissionPaise,
+          ...bookingTaxColumns(
+            bookingTaxes({ source: 'app', hotelGstRegistered: property.gstRegistered, basePaise: q.basePaise, gstPaise: q.gstPaise, commissionPaise: q.commissionPaise }, cfg),
+          ),
           totalAmountPaise: q.totalPaise,
         },
         roomType.id,

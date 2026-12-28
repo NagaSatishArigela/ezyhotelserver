@@ -194,7 +194,7 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
       expect(res.body.pricingSnapshot).toBeUndefined();
       const saved = await f.prisma.booking.findUniqueOrThrow({ where: { id: res.body.id } });
       expect(saved.platformFeePaise).toBe(15_000);
-      expect(saved.pricingSnapshot).toMatchObject({ capApplied: true, gstBasis: 'room_day_price', commissionPct: 15 });
+      expect(saved.pricingSnapshot).toMatchObject({ capApplied: true, gstBasis: 'charged_amount', commissionPct: 15 });
       expect(new Date(res.body.checkOutAt).getTime()).toBe(istAt(date, 18).getTime());
       expect(new Date(res.body.blockedUntil).getTime()).toBe(istAt(date, 18, 30).getTime());
 
@@ -215,6 +215,12 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
       const admin = await f.createUser({ globalRole: GlobalRole.SUPER_ADMIN });
       const adminToken = await f.tokenFor(admin);
 
+      // Government rule (default): the value charged. ₹3,000 for 3 h ≤ ₹7,500 → 5%.
+      const charged = await book(guestToken, property, premium, istAt(istDatePlus(3), 10), 3).expect(201);
+      expect(Number(charged.body.gstRatePct)).toBe(5);
+
+      // The super admin can still test the room's day price if the CA says so.
+      await f.http().patch('/super-admin/settings').set('Authorization', `Bearer ${adminToken}`).send({ gstHourlyBasis: 'room_day_price' }).expect(200);
       const high = await book(guestToken, property, premium, istAt(istDatePlus(1), 10), 3).expect(201);
       expect(Number(high.body.gstRatePct)).toBe(18); // day price ₹9,000 > ₹7,500
       expect(high.body.gstAmountPaise).toBe(54_000);
@@ -223,10 +229,6 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
       const twelve = await book(guestToken, property, premium, istAt(istDatePlus(2), 10), 3).expect(201);
       expect(Number(twelve.body.gstRatePct)).toBe(12);
       expect(twelve.body.gstAmountPaise).toBe(36_000);
-
-      await f.http().patch('/super-admin/settings').set('Authorization', `Bearer ${adminToken}`).send({ gstHourlyBasis: 'charged_amount' }).expect(200);
-      const charged = await book(guestToken, property, premium, istAt(istDatePlus(3), 10), 3).expect(201);
-      expect(Number(charged.body.gstRatePct)).toBe(5); // ₹3,000 charged ≤ ₹7,500
 
       // Earlier bookings keep the rate they were sold at.
       const first = await f.prisma.booking.findUniqueOrThrow({ where: { id: high.body.id } });
@@ -457,7 +459,7 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
       const admin = await f.createUser({ globalRole: GlobalRole.SUPER_ADMIN });
       const token = await f.tokenFor(admin);
       const get = await f.http().get('/super-admin/settings').set('Authorization', `Bearer ${token}`).expect(200);
-      expect(get.body).toMatchObject({ maxStayDays: 7, hourlyRateMinPaise: 10_000, hourlyRateMaxPaise: 500_000, shortStayHoldMinutes: 10, gstThresholdPaise: 750_000, gstHourlyBasis: 'room_day_price' });
+      expect(get.body).toMatchObject({ maxStayDays: 7, hourlyRateMinPaise: 10_000, hourlyRateMaxPaise: 500_000, shortStayHoldMinutes: 10, gstThresholdPaise: 750_000, gstHourlyBasis: 'charged_amount' });
       expect(Number(get.body.dayToHourlyMinRatio)).toBe(4);
       expect(Number(get.body.gstLowPct)).toBe(5);
       expect(Number(get.body.gstHighPct)).toBe(18);

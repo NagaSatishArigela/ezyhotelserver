@@ -8,6 +8,10 @@ export interface CapturedMoney {
   totalAmountPaise: number; // guest paid (base + GST)
   gstAmountPaise: number;
   platformFeePaise: number; // commission carved out of the base
+  /** GST rules (gst-rules.ts); null/absent: booked before them. */
+  gstLiability?: 'hotel' | 'ezyhotels' | null;
+  tcsPaise?: number;
+  commissionGstPaise?: number;
 }
 
 /**
@@ -34,11 +38,21 @@ export function onlineRefundLegs(booking: CapturedMoney, refundPaise: number): L
     gst = r - fee;
   }
   const owner = r - gst - fee;
+  // The GST went to the hotel when it is the one that pays it; the TCS and the
+  // GST on commission withheld from the hotel come back in proportion.
+  const gstToHotel = booking.gstLiability === 'hotel';
+  const share = (p: number | undefined) => Math.round(((p ?? 0) * r) / total);
+  const tcs = share(booking.tcsPaise);
+  const commissionGst = share(booking.commissionGstPaise);
   return [
     { account: LedgerAccount.guest_clearing, direction: LedgerDirection.credit, amountPaise: r, memo: REFUND_DUE_MEMO },
-    { account: LedgerAccount.owner_payable, direction: LedgerDirection.debit, amountPaise: owner, memo: REFUND_DUE_MEMO },
+    { account: LedgerAccount.owner_payable, direction: LedgerDirection.debit, amountPaise: gstToHotel ? owner + gst : owner, memo: REFUND_DUE_MEMO },
     { account: LedgerAccount.platform_commission, direction: LedgerDirection.debit, amountPaise: fee, memo: REFUND_DUE_MEMO },
-    { account: LedgerAccount.gst_payable, direction: LedgerDirection.debit, amountPaise: gst, memo: REFUND_DUE_MEMO },
+    { account: LedgerAccount.gst_payable, direction: LedgerDirection.debit, amountPaise: gstToHotel ? 0 : gst, memo: REFUND_DUE_MEMO },
+    { account: LedgerAccount.gst_payable, direction: LedgerDirection.debit, amountPaise: commissionGst, memo: REFUND_DUE_MEMO },
+    { account: LedgerAccount.owner_payable, direction: LedgerDirection.credit, amountPaise: commissionGst, memo: REFUND_DUE_MEMO },
+    { account: LedgerAccount.tcs_payable, direction: LedgerDirection.debit, amountPaise: tcs, memo: REFUND_DUE_MEMO },
+    { account: LedgerAccount.owner_payable, direction: LedgerDirection.credit, amountPaise: tcs, memo: REFUND_DUE_MEMO },
   ].filter((l) => l.amountPaise > 0);
 }
 
@@ -55,7 +69,8 @@ export function refundTxnRef(bookingRef: string, at: Date = new Date()): string 
 export async function postOnlineRefund(
   ledger: LedgerService,
   tx: Prisma.TransactionClient,
-  booking: Pick<Booking, 'id' | 'bookingRef' | 'source' | 'paymentStatus' | 'totalAmountPaise' | 'gstAmountPaise' | 'platformFeePaise'>,
+  booking: Pick<Booking, 'id' | 'bookingRef' | 'source' | 'paymentStatus' | 'totalAmountPaise' | 'gstAmountPaise' | 'platformFeePaise'> &
+    Partial<Pick<Booking, 'gstLiability' | 'tcsPaise' | 'commissionGstPaise'>>,
   refundPaise: number,
   at: Date = new Date(),
 ): Promise<void> {

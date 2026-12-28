@@ -192,15 +192,19 @@ describe('Payments + Ledger (e2e)', () => {
     const sum = (acc: LedgerAccount, dir: LedgerDirection) =>
       entries.filter((e) => e.account === acc && e.direction === dir).reduce((s, e) => s + e.amountPaise, 0);
 
+    // A hotel not registered for GST: EzyHotels pays the guest's GST (9(5))
+    // and charges the hotel 18% GST on its commission (₹81).
     expect(sum(LedgerAccount.guest_clearing, LedgerDirection.debit)).toBe(315_000);
     expect(sum(LedgerAccount.owner_payable, LedgerDirection.credit)).toBe(255_000);
+    expect(sum(LedgerAccount.owner_payable, LedgerDirection.debit)).toBe(8_100);
     expect(sum(LedgerAccount.platform_commission, LedgerDirection.credit)).toBe(45_000);
-    expect(sum(LedgerAccount.gst_payable, LedgerDirection.credit)).toBe(15_000);
+    expect(sum(LedgerAccount.gst_payable, LedgerDirection.credit)).toBe(15_000 + 8_100);
+    expect(sum(LedgerAccount.tcs_payable, LedgerDirection.credit)).toBe(0);
 
     const totalDebit = entries.filter((e) => e.direction === LedgerDirection.debit).reduce((s, e) => s + e.amountPaise, 0);
     const totalCredit = entries.filter((e) => e.direction === LedgerDirection.credit).reduce((s, e) => s + e.amountPaise, 0);
     expect(totalDebit).toBe(totalCredit); // double-entry invariant
-    expect(totalDebit).toBe(315_000);
+    expect(totalDebit).toBe(315_000 + 8_100);
   });
 
   it('rejects a forged signature, captures nothing, and posts no ledger', async () => {

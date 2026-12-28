@@ -27,6 +27,7 @@ function makeProperty(o: Record<string, unknown> = {}): any {
     ownerId: 'user-owner',
     status: 'approved',
     isActive: true,
+    gstRegistered: true,
     minBookingHours: 3,
     cleaningBufferMinutes: 30,
     requireGuestId: true,
@@ -345,6 +346,13 @@ describe('walk-ins', () => {
     roomNumber: '106',
     payment: { method: 'cash' },
     ...o,
+  });
+
+  it('a hotel not registered for GST charges no GST on a walk-in (its own sale)', async () => {
+    const { actions, prisma } = setup({ booking: null, property: makeProperty({ gstRegistered: false }) });
+    await actions.createWalkIn(PROP, dto(), manager);
+    const data = prisma.booking.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({ baseAmountPaise: 200000, gstAmountPaise: 0, totalAmountPaise: 200000, gstLiability: 'hotel', tcsPaise: 0 });
   });
 
   it('prices on the server (capped per-hour + GST), checks in, posts balanced hotel_collected legs', async () => {

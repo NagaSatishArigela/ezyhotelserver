@@ -35,6 +35,8 @@ export interface GuestBookingView {
   gstRatePct: number;
   baseAmountPaise: number;
   gstAmountPaise: number;
+  /** Who charges and pays the GST: the hotel, or EzyHotels under section 9(5). Null: older booking. */
+  gstPaidBy: 'hotel' | 'ezyhotels' | null;
   totalAmountPaise: number;
   refundAmountPaise: number | null;
   extensionAmountPaise: number | null;
@@ -76,6 +78,7 @@ export function guestBookingView(b: Booking, opts: { includeQr: boolean }): Gues
     gstRatePct: Number(b.gstRatePct),
     baseAmountPaise: b.baseAmountPaise,
     gstAmountPaise: b.gstAmountPaise,
+    gstPaidBy: b.gstLiability ?? null,
     totalAmountPaise: b.totalAmountPaise,
     refundAmountPaise: b.refundAmountPaise,
     extensionAmountPaise: b.extensionAmountPaise,

@@ -34,3 +34,9 @@ export class HotelCommissionDto {
   @Max(30)
   commissionPct: number | null;
 }
+
+/** PATCH /super-admin/properties/:id/gst: is the hotel registered for GST? */
+export class HotelGstDto {
+  @IsBoolean()
+  gstRegistered: boolean;
+}
