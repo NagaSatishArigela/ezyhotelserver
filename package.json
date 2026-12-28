@@ -21,7 +21,8 @@
     "openapi:generate": "ts-node -T scripts/generate-openapi.ts",
     "postman:generate": "node scripts/generate-postman.js",
     "postman:update": "npm run openapi:generate && npm run postman:generate",
-    "prepare": "husky"
+    "prepare": "husky",
+    "seed:demo": "ts-node -T prisma/seed-demo.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1127.0",

@@ -47,7 +47,7 @@ import { CheckInDto } from './dto/check-in.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { ownGuestView } from './booking-views';
 import { HOURS_PER_DAY, PricingError, Quote } from './pricing/pricing';
-import { PreviewInput, PreviewResult, PublicQuote, previewPrices, publicQuote } from './pricing/pricing-preview';
+import { GuestQuote, PreviewInput, PreviewResult, PublicQuote, previewPrices, withoutCommission } from './pricing/pricing-preview';
 import { PricingConfig, PricingService } from './pricing/pricing.service';
 
 const CHECK_IN_EARLY_WINDOW_MINUTES = 15;
@@ -114,7 +114,7 @@ export function lengthBucket(hours: number): LengthBucket {
   return 'multi-day';
 }
 
-export type PublicQuoteView = PublicQuote & {
+export type PublicQuoteView = GuestQuote<PublicQuote> & {
   minHours: number;
   maxHours: number;
   /** Festival price rule that set this price, if any (by check-in date). */
@@ -173,9 +173,27 @@ export class BookingsService {
   // ─── Pricing preview / public quote / public availability (M11) ──────────
 
   /** POST /pricing/preview — owner price editor, before saving. */
-  async previewPricing(input: PreviewInput): Promise<PreviewResult> {
+  async previewPricing(
+    input: PreviewInput,
+    user?: { id: string; globalRole: GlobalRole },
+  ): Promise<PreviewResult | (Omit<PreviewResult, 'quotes'> & { quotes: GuestQuote<PublicQuote>[] })> {
     const cfg = await this.pricing.getConfig();
-    return previewPrices(input, cfg, cfg.commissionPct);
+    const result = previewPrices(input, cfg, cfg.commissionPct);
+    if (!user || (await this.seesCommission(user))) return result;
+    return { ...result, quotes: result.quotes.map((q) => withoutCommission(q)) };
+  }
+
+  /**
+   * Commission is between a hotel and EzyHotels: its owners and applicants,
+   * and EzyHotels admins, see it; guests, managers and staff don't.
+   */
+  private async seesCommission(user: { id: string; globalRole: GlobalRole }): Promise<boolean> {
+    if (user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN) return true;
+    const [owns, ownerRole] = await Promise.all([
+      this.prisma.property.count({ where: { ownerId: user.id } }),
+      this.prisma.userPropertyRole.count({ where: { userId: user.id, role: 'OWNER' } }),
+    ]);
+    return owns + ownerRole > 0;
   }
 
   /**
@@ -192,8 +210,13 @@ export class BookingsService {
       const { property, membership } = await this.access.context(user.id, propertyId);
       const admin = user.globalRole === GlobalRole.SUPER_ADMIN || user.globalRole === GlobalRole.ADMIN;
       if (!property) throw new NotFoundException('Property not found');
-      if (!admin && property.ownerId !== user.id && !membership) throw new ForbiddenException('Not your property');
+      // Owners, applicants and EzyHotels staff only; managers and staff don't see commission.
+      if (!admin && property.ownerId !== user.id && membership?.role !== 'OWNER') {
+        throw new ForbiddenException('Only the hotel owner can see its commission');
+      }
       hotelCfg = this.pricing.forProperty(cfg, property);
+    } else if (!(await this.seesCommission(user))) {
+      throw new ForbiddenException('Only hotel owners can see the commission rate');
     }
     return {
       commissionPct: hotelCfg.commissionPct,
@@ -217,7 +240,7 @@ export class BookingsService {
     const q = this.quoteOrThrow(cfg, priced.room, hours);
     const normal = priced.rule ? this.quoteOrThrow(cfg, roomType, hours) : null;
     return {
-      ...publicQuote(q),
+      ...withoutCommission(q),
       minHours: limits.minHours,
       maxHours: limits.maxHours,
       festival: priced.rule ? { name: priced.rule.name } : null,

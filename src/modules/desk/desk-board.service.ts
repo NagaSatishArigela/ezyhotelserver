@@ -39,6 +39,7 @@ import {
   stayHoursError,
 } from './desk-rules';
 import { istDate } from '../bookings/pricing/price-rules';
+import { withoutCommission } from '../bookings/pricing/pricing-preview';
 import { DeskBookingView, DeskRepository, DeskViewer } from './desk.repository';
 import { OwnerBookingsQueryDto } from './dto/desk.dto';
 
@@ -365,7 +366,8 @@ export class DeskBoardService {
         sellable,
         free,
         available: free > 0 && quote !== null,
-        quote,
+        // The desk sees what the guest pays, not the commission.
+        quote: quote ? withoutCommission(quote) : null,
         reason,
         festival: priced.rule ? { name: priced.rule.name } : null,
         maxOccupancy: rt.maxOccupancy,

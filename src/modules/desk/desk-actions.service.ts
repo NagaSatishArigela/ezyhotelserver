@@ -43,6 +43,7 @@ import {
 } from '../bookings/bookings.repository';
 import { longestStayFrom, peakConcurrent, sellableRooms } from '../bookings/capacity';
 import { PricingError, Quote } from '../bookings/pricing/pricing';
+import { withoutCommission } from '../bookings/pricing/pricing-preview';
 import { PricingConfig, PricingService } from '../bookings/pricing/pricing.service';
 import { alreadyChargedBase, dueTotal, extensionRates, uncollectedAdminExtensions } from '../bookings/extension-pricing';
 import {
@@ -587,7 +588,7 @@ export class DeskActionsService {
     const remaining = cfg.maxStayDays * 24 - booking.durationHours;
     const maxHoursAvailable = longestStayFrom(intervals, sellable, booking.checkOutAt, property.cleaningBufferMinutes, remaining);
     return {
-      ...q,
+      ...withoutCommission(q),
       available,
       currentCheckOutAt: booking.checkOutAt,
       newCheckOutAt,
@@ -703,7 +704,7 @@ export class DeskActionsService {
       });
     }
     const view = await this.repo.viewOne(updated, { typeName, viewer: await this.repo.viewer(user, property) });
-    return { booking: view, extension: result.ext, deskPayment: result.deskPayment, quote: q };
+    return { booking: view, extension: result.ext, deskPayment: result.deskPayment, quote: withoutCommission(q) };
   }
 
   /**
@@ -957,7 +958,7 @@ export class DeskActionsService {
       });
     }
     const view = await this.repo.viewOne(created.booking, { typeName, viewer: await this.repo.viewer(user, property) });
-    return { ...view, guestIdMasked: maskGuestId(created.last4), quote };
+    return { ...view, guestIdMasked: maskGuestId(created.last4), quote: withoutCommission(quote) };
   }
 
   /**

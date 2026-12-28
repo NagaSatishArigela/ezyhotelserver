@@ -56,11 +56,12 @@ describe('M11 pricing, availability and app bookings (e2e)', () => {
     });
 
     it('previews 3 h, the cap point, a capped stay and 26 h = 1 day + 2 h', async () => {
-      const owner = await f.createUser();
+      // A hotel owner (commission is shown only to owners and EzyHotels admins).
+      const { ownerToken } = await world();
       const res = await f
         .http()
         .post('/pricing/preview')
-        .set('Authorization', `Bearer ${await f.tokenFor(owner)}`)
+        .set('Authorization', `Bearer ${ownerToken}`)
         .send({ hourlyRatePaise: 20_000, fulldayRatePaise: 100_000, hours: [3, 5, 6, 24, 26], minBookingHours: 3 })
         .expect(200);
 
