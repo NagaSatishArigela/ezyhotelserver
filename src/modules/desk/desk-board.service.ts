@@ -352,7 +352,7 @@ export class DeskBoardService {
       let quote: Quote | null = null;
       let reason: string | null = null;
       try {
-        quote = this.pricing.quoteWith(cfg, priced.room, hours, { walkIn: true });
+        quote = this.pricing.quoteWith(cfg, priced.room, hours, { walkIn: true, gstFree: !property.gstRegistered });
       } catch (err) {
         if (!(err instanceof PricingError)) throw err;
         reason = err.message;

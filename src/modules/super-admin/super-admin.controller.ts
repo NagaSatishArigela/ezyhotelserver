@@ -1,4 +1,4 @@
-import { DirectoryQueryDto, UpdatePlatformUserDto, HotelStatusDto, HotelCommissionDto } from './dto/directory.dto';
+import { DirectoryQueryDto, UpdatePlatformUserDto, HotelStatusDto, HotelCommissionDto, HotelGstDto } from './dto/directory.dto';
 import {
   Body, Controller, Get, HttpCode, HttpStatus,
   Param, ParseUUIDPipe, Patch, Post, Query, UseGuards,
@@ -30,6 +30,9 @@ export class SuperAdminController {
   @Get('properties') properties(@Query() query: DirectoryQueryDto) { return this.service.properties(query); }
   @ApiOperation({ summary: "Set a hotel's own commission rate, or null for the platform default" })
   @Patch('properties/:id/commission') hotelCommission(@Param('id', ParseUUIDPipe) id: string, @Body() dto: HotelCommissionDto) { return this.service.setHotelCommission(id, dto.commissionPct); }
+
+  @ApiOperation({ summary: 'Mark a hotel as registered for GST, or not (who pays the GST on its app bookings)' })
+  @Patch('properties/:id/gst') hotelGst(@Param('id', ParseUUIDPipe) id: string, @Body() dto: HotelGstDto) { return this.service.setHotelGst(id, dto.gstRegistered); }
   @Patch('properties/:id/status') hotelStatus(@Param('id', ParseUUIDPipe) id: string, @Body() dto: HotelStatusDto) { return this.service.suspendHotel(id, dto.suspended); }
 
   @ApiOperation({ summary: 'Platform-wide KPI stats' })

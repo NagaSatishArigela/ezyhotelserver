@@ -136,6 +136,7 @@ export class M11Fixtures {
         status: PropertyStatus.approved,
         bookingPolicy: BookingPolicy.both,
         minBookingHours: 3,
+        gstRegistered: true, // a GST-registered hotel unless a test says otherwise
         nightDesk: true,
         amenities: [],
         ...(overrides as object), // JSON columns: Partial<Model> allows null, create input does not

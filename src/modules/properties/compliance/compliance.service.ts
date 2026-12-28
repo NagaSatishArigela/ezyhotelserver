@@ -86,6 +86,10 @@ export class ComplianceService {
       formCAcknowledgedAt: now,
     });
 
+    // A GSTIN means the hotel is registered: it pays the GST on its app
+    // bookings (gst-rules.ts). The super admin can change this later.
+    await this.repo.setGstRegistered(propertyId, !!dto.gstin);
+
     await this.repo.replaceDocuments(
       propertyId,
       (dto.documents ?? []).map((doc) => ({

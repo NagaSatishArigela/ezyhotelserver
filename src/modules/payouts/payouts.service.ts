@@ -16,7 +16,8 @@ import { LedgerLeg, LedgerService } from '../finance/ledger.service';
 import { PlatformConfigService } from '../platform/platform-config.service';
 import { GenerateBatchDto } from './dto/generate-batch.dto';
 import { ListAdminPayoutsQueryDto, ListPayoutsQueryDto } from './dto/list-payouts-query.dto';
-import { CompletedBookingRow, OwnerItemRow, PayoutBatchWithItems, PayoutsRepository } from './payouts.repository';
+import { CompletedBookingRow, OwnerItemRow, PayoutBatchWithItems, PayoutLink, PayoutsRepository, linkNetPaise } from './payouts.repository';
+import { payoutTaxLine } from '../finance/gst-rules';
 
 export interface BatchSummary {
   id: string;
@@ -40,6 +41,9 @@ export interface OwnerPayoutSummary {
   status: PayoutItemStatus;
   grossAmountPaise: number;
   tdsPaise: number;
+  gstToHotelPaise: number;
+  commissionGstPaise: number;
+  tcsPaise: number;
   netAmountPaise: number;
   bookingCount: number;
   releasedAt: Date | null;
@@ -86,7 +90,7 @@ export class PayoutsService {
 
     const propertyMap = new Map<
       string,
-      { propertyId: string; ownerId: string; bookings: { bookingId: string; ownerGrossPaise: number; tdsPaise: number }[] }
+      { propertyId: string; ownerId: string; bookings: PayoutLink[] }
     >();
 
     for (const row of bookingRows) {
@@ -99,13 +103,23 @@ export class PayoutsService {
         entry = { propertyId: row.property_id, ownerId: row.owner_id, bookings: [] };
         propertyMap.set(row.property_id, entry);
       }
-      entry.bookings.push({ bookingId: row.booking_id, ownerGrossPaise: ownerGross, tdsPaise: tds });
+      // GST rules: a registered hotel gets its guests' GST to pay; TCS and the
+      // GST on commission are withheld (gst-rules.ts).
+      const taxes = payoutTaxLine({
+        liability: row.gst_liability,
+        basePaise: Number(row.base_amount_paise),
+        refundPaise: Number(row.refund_amount_paise),
+        gstPaise: Number(row.gst_amount_paise ?? 0),
+        tcsPaise: Number(row.tcs_paise ?? 0),
+        commissionGstPaise: Number(row.commission_gst_paise ?? 0),
+      });
+      entry.bookings.push({ bookingId: row.booking_id, ownerGrossPaise: ownerGross, tdsPaise: tds, ...taxes });
     }
 
     const items = Array.from(propertyMap.values());
 
     const totalNet = items.reduce(
-      (sum, it) => sum + it.bookings.reduce((s, b) => s + b.ownerGrossPaise - b.tdsPaise, 0),
+      (sum, it) => sum + it.bookings.reduce((s, b) => s + linkNetPaise(b), 0),
       0,
     );
     const totalGross = items.reduce(
@@ -192,7 +206,10 @@ export class PayoutsService {
       // by the gross, credit the withheld TDS and the net actually settled to
       // the bank. Balances to zero. Drop zero legs (e.g. no TDS).
       const legs: LedgerLeg[] = [
-        { account: LedgerAccount.owner_payable, direction: LedgerDirection.debit, amountPaise: item.grossAmountPaise, memo: 'Owner payout released' },
+        // net + TDS: the gross after commission, plus the guests' GST passed
+        // to a registered hotel, less TCS and GST on commission (taken from
+        // owner_payable at capture). Same as the gross for older payouts.
+        { account: LedgerAccount.owner_payable, direction: LedgerDirection.debit, amountPaise: item.netAmountPaise + item.tdsPaise, memo: 'Owner payout released' },
         { account: LedgerAccount.tds_payable, direction: LedgerDirection.credit, amountPaise: item.tdsPaise, memo: 'TDS withheld on payout' },
         { account: LedgerAccount.bank_settlement, direction: LedgerDirection.credit, amountPaise: item.netAmountPaise, memo: 'Net settled to owner bank' },
       ].filter((l) => l.amountPaise > 0);
@@ -269,6 +286,9 @@ export class PayoutsService {
       status: r.status,
       grossAmountPaise: r.gross_amount_paise,
       tdsPaise: r.tds_paise,
+      gstToHotelPaise: r.gst_to_hotel_paise,
+      commissionGstPaise: r.commission_gst_paise,
+      tcsPaise: r.tcs_paise,
       netAmountPaise: r.net_amount_paise,
       bookingCount: r.booking_count,
       releasedAt: r.released_at,
@@ -288,6 +308,9 @@ export class PayoutsService {
       status: item.status,
       grossAmountPaise: item.grossAmountPaise,
       tdsPaise: item.tdsPaise,
+      gstToHotelPaise: item.gstToHotelPaise,
+      commissionGstPaise: item.commissionGstPaise,
+      tcsPaise: item.tcsPaise,
       netAmountPaise: item.netAmountPaise,
       bookingCount: item.bookingCount,
       releasedAt: item.releasedAt,
@@ -296,6 +319,10 @@ export class PayoutsService {
         bookingId: b.bookingId,
         ownerGrossPaise: b.ownerGrossPaise,
         tdsPaise: b.tdsPaise,
+        gstToHotelPaise: b.gstToHotelPaise,
+        commissionGstPaise: b.commissionGstPaise,
+        tcsPaise: b.tcsPaise,
+        netPaise: linkNetPaise(b),
       })),
     };
   }

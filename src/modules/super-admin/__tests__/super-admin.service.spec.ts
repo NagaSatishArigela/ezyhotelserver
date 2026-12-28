@@ -29,6 +29,8 @@ function buildSettings(overrides: Partial<PlatformSettings> = {}): PlatformSetti
     festivalPresetPercents: [10, 20, 30],
     commissionPct: new Decimal('15.00'),
     tdsPct: new Decimal('1.00'),
+    tcsPct: new Decimal('0.50'),
+    commissionGstPct: new Decimal('18.00'),
     payoutDayOfWeek: 1,
     minBookingHours: 1,
     maxBookingHours: 24,

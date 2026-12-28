@@ -11,6 +11,7 @@ import {
   BookingSource,
   BookingStatus,
   ExtensionActor,
+  GstLiability,
   LedgerAccount,
   LedgerDirection,
   Payment,
@@ -82,12 +83,24 @@ export function onlineCaptureLegs(
   commissionPaise: number,
   gstPaise: number,
   memoPrefix = '',
+  taxes: { liability: GstLiability | null; tcsPaise?: number; commissionGstPaise?: number } = { liability: null },
 ): LedgerLeg[] {
+  // GST rules (gst-rules.ts): a registered hotel pays its guests' GST, so
+  // EzyHotels owes that GST to the hotel; otherwise EzyHotels pays it (9(5)).
+  const gstToHotel = taxes.liability === GstLiability.hotel;
+  const tcs = taxes.tcsPaise ?? 0;
+  const commissionGst = taxes.commissionGstPaise ?? 0;
   return [
     { account: LedgerAccount.guest_clearing, direction: LedgerDirection.debit, amountPaise: totalPaise, memo: `${memoPrefix}Guest payment captured` },
     { account: LedgerAccount.owner_payable, direction: LedgerDirection.credit, amountPaise: basePaise - commissionPaise, memo: `${memoPrefix}Owner earnings (base − commission)` },
     { account: LedgerAccount.platform_commission, direction: LedgerDirection.credit, amountPaise: commissionPaise, memo: `${memoPrefix}Platform commission` },
-    { account: LedgerAccount.gst_payable, direction: LedgerDirection.credit, amountPaise: gstPaise, memo: `${memoPrefix}GST collected` },
+    gstToHotel
+      ? { account: LedgerAccount.owner_payable, direction: LedgerDirection.credit, amountPaise: gstPaise, memo: `${memoPrefix}GST collected for the hotel to pay` }
+      : { account: LedgerAccount.gst_payable, direction: LedgerDirection.credit, amountPaise: gstPaise, memo: taxes.liability ? `${memoPrefix}GST payable by EzyHotels (section 9(5))` : `${memoPrefix}GST collected` },
+    { account: LedgerAccount.owner_payable, direction: LedgerDirection.debit, amountPaise: commissionGst, memo: `${memoPrefix}GST on commission, charged to the hotel` },
+    { account: LedgerAccount.gst_payable, direction: LedgerDirection.credit, amountPaise: commissionGst, memo: `${memoPrefix}GST on commission` },
+    { account: LedgerAccount.owner_payable, direction: LedgerDirection.debit, amountPaise: tcs, memo: `${memoPrefix}TCS withheld (section 52)` },
+    { account: LedgerAccount.tcs_payable, direction: LedgerDirection.credit, amountPaise: tcs, memo: `${memoPrefix}TCS (section 52)` },
   ].filter((l) => l.amountPaise > 0);
 }
 
@@ -210,6 +223,8 @@ export class PaymentsService {
       booking.baseAmountPaise,
       booking.platformFeePaise,
       booking.gstAmountPaise,
+      '',
+      { liability: booking.gstLiability, tcsPaise: booking.tcsPaise, commissionGstPaise: booking.commissionGstPaise },
     );
 
     const captured = await this.prisma.$transaction(async (tx) => {
@@ -562,7 +577,8 @@ export class PaymentsService {
                     capturedAt: new Date(),
                   },
                 });
-                const legs = onlineCaptureLegs(q.totalPaise, q.amountPaise, q.commissionPaise, q.gstPaise, 'Extension: ');
+                // The extension's GST follows the booking's (no TCS or commission GST on extensions yet).
+                const legs = onlineCaptureLegs(q.totalPaise, q.amountPaise, q.commissionPaise, q.gstPaise, 'Extension: ', { liability: booking.gstLiability });
                 if (legs.length >= 2) {
                   await this.ledger.post(
                     {

@@ -6,6 +6,10 @@ import { PrismaService } from '../../database/prisma.service';
 export class ComplianceRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  async setGstRegistered(propertyId: string, gstRegistered: boolean): Promise<void> {
+    await this.prisma.property.update({ where: { id: propertyId }, data: { gstRegistered } });
+  }
+
   findComplianceDocByProperty(propertyId: string): Promise<PropertyComplianceDoc | null> {
     return this.prisma.propertyComplianceDoc.findUnique({ where: { propertyId } });
   }

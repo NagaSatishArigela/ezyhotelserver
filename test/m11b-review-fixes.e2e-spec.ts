@@ -262,16 +262,19 @@ describe('M11b review fixes (e2e)', () => {
 
       // owner_payable: owner earnings on online money − the owner share of each refund
       // (walk-in commission is 0 at launch and desk money settles at once).
+      // GST rules: a registered hotel is also owed its guests' GST, less TCS
+      // and GST on commission (gst-rules.ts).
       const refundLegs = await f.prisma.ledgerEntry.findMany({ where: { memo: 'refund_due', account: 'owner_payable' } });
       const earned = apps
         .filter((x) => x.paymentStatus !== 'pending')
-        .reduce((s, x) => s + x.baseAmountPaise - x.platformFeePaise, 0);
-      expect(bal.owner_payable).toBe(earned - refundLegs.reduce((s, l) => s + l.amountPaise, 0));
+        .reduce((s, x) => s + x.baseAmountPaise - x.platformFeePaise - x.commissionGstPaise + (x.gstLiability === 'hotel' ? x.gstAmountPaise - x.tcsPaise : 0), 0);
+      const refundedToOwner = refundLegs.reduce((s, l) => s + (l.direction === 'debit' ? l.amountPaise : -l.amountPaise), 0);
+      expect(bal.owner_payable).toBe(earned - refundedToOwner);
       // The refund legs mirror the capture: e.g. B's full refund.
       const bRow = apps.find((x) => x.id === bb.id)!;
       const bLegs = onlineRefundLegs(bRow, bRow.refundAmountPaise ?? 0);
-      const bOwner = await f.prisma.ledgerEntry.findFirst({ where: { refId: bb.id, memo: 'refund_due', account: 'owner_payable' } });
-      expect(bOwner?.amountPaise).toBe(bLegs.find((l) => l.account === 'owner_payable')?.amountPaise);
+      const bOwner = await f.prisma.ledgerEntry.findFirst({ where: { refId: bb.id, memo: 'refund_due', account: 'owner_payable', direction: 'debit' } });
+      expect(bOwner?.amountPaise).toBe(bLegs.find((l) => l.account === 'owner_payable' && l.direction === 'debit')?.amountPaise);
     });
   });
 

@@ -37,6 +37,9 @@ function makeItem(overrides: Partial<PayoutItem> = {}): PayoutItem {
     bookingCount: 2,
     grossAmountPaise: 100_000,
     tdsPaise: 1_000,
+    gstToHotelPaise: 0,
+    commissionGstPaise: 0,
+    tcsPaise: 0,
     netAmountPaise: 99_000,
     holdReason: null,
     bankRef: null,
@@ -55,6 +58,10 @@ function makeBookingRow(overrides: Partial<CompletedBookingRow> = {}): Completed
     base_amount_paise: 110_000n,
     platform_fee_paise: 10_000n,
     refund_amount_paise: 0n,
+    gst_amount_paise: 5_500n,
+    gst_liability: null,
+    tcs_paise: 0n,
+    commission_gst_paise: 0n,
     ...overrides,
   };
 }
@@ -188,6 +195,38 @@ describe('PayoutsService', () => {
       const [, , , items] = repo.createBatchAtomic.mock.calls[0];
       expect(items[0].bookings[0].ownerGrossPaise).toBe(130_000);
       expect(items[0].bookings[0].tdsPaise).toBe(1_300);
+    });
+
+    it('registered hotel: adds the guests’ GST and withholds TCS and GST on commission', async () => {
+      repo.getCompletedBookingsForCycle.mockResolvedValue([
+        makeBookingRow({
+          base_amount_paise: 200_000n, platform_fee_paise: 30_000n, refund_amount_paise: 0n,
+          gst_amount_paise: 10_000n, gst_liability: 'hotel', tcs_paise: 1_000n, commission_gst_paise: 5_400n,
+        }),
+      ]);
+      repo.createBatchAtomic.mockResolvedValue(makeBatch());
+
+      await service.generateBatch(dto);
+
+      const [, , , items, , , totalNet] = repo.createBatchAtomic.mock.calls[0];
+      expect(items[0].bookings[0]).toMatchObject({ ownerGrossPaise: 170_000, tdsPaise: 1_700, gstToHotelPaise: 10_000, commissionGstPaise: 5_400, tcsPaise: 1_000 });
+      // 170,000 + 10,000 − 5,400 − 1,000 − 1,700
+      expect(totalNet).toBe(171_900);
+    });
+
+    it('hotel not registered (EzyHotels pays the GST): only the GST on commission is withheld', async () => {
+      repo.getCompletedBookingsForCycle.mockResolvedValue([
+        makeBookingRow({
+          base_amount_paise: 200_000n, platform_fee_paise: 30_000n, refund_amount_paise: 0n,
+          gst_amount_paise: 10_000n, gst_liability: 'ezyhotels', tcs_paise: 0n, commission_gst_paise: 5_400n,
+        }),
+      ]);
+      repo.createBatchAtomic.mockResolvedValue(makeBatch());
+
+      await service.generateBatch(dto);
+
+      const [, , , , , , totalNet] = repo.createBatchAtomic.mock.calls[0];
+      expect(totalNet).toBe(170_000 - 5_400 - 1_700);
     });
   });
 

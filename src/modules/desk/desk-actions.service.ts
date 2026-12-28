@@ -44,6 +44,8 @@ import {
 import { longestStayFrom, peakConcurrent, sellableRooms } from '../bookings/capacity';
 import { PricingError, Quote } from '../bookings/pricing/pricing';
 import { withoutCommission } from '../bookings/pricing/pricing-preview';
+import { bookingTaxColumns } from '../finance/booking-tax-columns';
+import { bookingTaxes } from '../finance/gst-rules';
 import { PricingConfig, PricingService } from '../bookings/pricing/pricing.service';
 import { alreadyChargedBase, dueTotal, extensionRates, uncollectedAdminExtensions } from '../bookings/extension-pricing';
 import {
@@ -825,7 +827,7 @@ export class DeskActionsService {
     const priced = await this.pricing.roomOn(rt, new Date(), cfg);
     let quote: Quote;
     try {
-      quote = this.pricing.quoteWith(cfg, priced.room, dto.hours, { walkIn: true });
+      quote = this.pricing.quoteWith(cfg, priced.room, dto.hours, { walkIn: true, gstFree: !property.gstRegistered });
       if (priced.rule) quote.snapshot = { ...quote.snapshot, priceRule: priced.rule };
     } catch (err) {
       if (err instanceof PricingError) throw new BadRequestException(err.message);
@@ -895,6 +897,10 @@ export class DeskActionsService {
           baseAmountPaise: quote.basePaise,
           gstAmountPaise: quote.gstPaise,
           platformFeePaise: quote.commissionPaise,
+          // A walk-in is the hotel's own sale: the hotel charges and pays the GST.
+          ...bookingTaxColumns(
+            bookingTaxes({ source: 'walk_in', hotelGstRegistered: property.gstRegistered, basePaise: quote.basePaise, gstPaise: quote.gstPaise, commissionPaise: quote.commissionPaise }, cfg),
+          ),
           totalAmountPaise: quote.totalPaise,
           status: BookingStatus.checked_in,
           paymentStatus: PaymentStatus.success,

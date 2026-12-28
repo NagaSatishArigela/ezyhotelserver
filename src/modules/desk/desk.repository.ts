@@ -75,6 +75,8 @@ export interface DeskBookingView {
   gstRatePct: number;
   baseAmountPaise: number | null;
   gstAmountPaise: number | null;
+  /** Who pays the guest's GST: the hotel, or EzyHotels under section 9(5). */
+  gstPaidBy: 'hotel' | 'ezyhotels' | null;
   platformFeePaise: number | null;
   totalAmountPaise: number | null;
   refundAmountPaise: number | null;
@@ -313,6 +315,7 @@ export class DeskRepository {
       gstRatePct: Number(b.gstRatePct),
       baseAmountPaise: money ? b.baseAmountPaise : null,
       gstAmountPaise: money ? b.gstAmountPaise : null,
+      gstPaidBy: b.gstLiability ?? null,
       platformFeePaise: money ? b.platformFeePaise : null,
       totalAmountPaise: money ? b.totalAmountPaise : null,
       refundAmountPaise: money ? b.refundAmountPaise : null,

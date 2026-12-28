@@ -106,6 +106,20 @@ export class UpdateSettingsDto {
   @IsIn(GST_HOURLY_BASIS_VALUES)
   gstHourlyBasis?: (typeof GST_HOURLY_BASIS_VALUES)[number];
 
+  /** TCS under section 52 on app bookings at registered hotels (percent of the price before GST). */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(5)
+  tcsPct?: number;
+
+  /** GST on EzyHotels' commission to the hotel (percent). */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(28)
+  commissionGstPct?: number;
+
   /** Commission on desk walk-ins (0 at launch). */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })

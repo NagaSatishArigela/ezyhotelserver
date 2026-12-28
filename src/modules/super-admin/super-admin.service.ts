@@ -34,7 +34,7 @@ export class SuperAdminService {
   async properties(query: DirectoryQueryDto) {
     const where = query.q ? { OR: [{ name: { contains: query.q, mode: 'insensitive' as const } }, { city: { contains: query.q, mode: 'insensitive' as const } }] } : {};
     const [properties, total] = await this.prisma.$transaction([
-      this.prisma.property.findMany({ where, select: { id: true, name: true, city: true, ownerId: true, status: true, isActive: true, commissionPctOverride: true }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit }), this.prisma.property.count({ where }),
+      this.prisma.property.findMany({ where, select: { id: true, name: true, city: true, ownerId: true, status: true, isActive: true, commissionPctOverride: true, gstRegistered: true }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit }), this.prisma.property.count({ where }),
     ]);
     const owners = await this.prisma.user.findMany({ where: { id: { in: properties.map(p => p.ownerId) } }, select: { id: true, name: true, email: true } });
     return { items: properties.map(({ commissionPctOverride, ...p }) => ({ ...p, commissionPct: commissionPctOverride == null ? null : Number(commissionPctOverride), owner: owners.find(o => o.id === p.ownerId) })), total, page: query.page, limit: query.limit };
@@ -159,5 +159,16 @@ export class SuperAdminService {
       select: { id: true, name: true, commissionPctOverride: true },
     });
     return { id: row.id, name: row.name, commissionPct: row.commissionPctOverride == null ? null : Number(row.commissionPctOverride) };
+  }
+
+  /**
+   * Is the hotel registered for GST? A registered hotel pays the GST on its
+   * app bookings and EzyHotels collects TCS; otherwise EzyHotels pays the GST
+   * under section 9(5). Applies to bookings made from now on.
+   */
+  async setHotelGst(id: string, gstRegistered: boolean) {
+    const exists = await this.prisma.property.findUnique({ where: { id }, select: { id: true } });
+    if (!exists) throw new NotFoundException('Property not found');
+    return this.prisma.property.update({ where: { id }, data: { gstRegistered }, select: { id: true, name: true, gstRegistered: true } });
   }
 }

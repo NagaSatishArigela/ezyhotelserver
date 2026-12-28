@@ -11,9 +11,10 @@ import {
   quoteExtension,
   validateRates,
 } from './pricing';
+import { TaxSettings } from '../../finance/gst-rules';
 import { AppliedRule, PriceRuleLike, dateOnly, festivalRoom, istDate, pickRule } from './price-rules';
 
-export interface PricingConfig extends GstSettings, RateRules {
+export interface PricingConfig extends GstSettings, RateRules, TaxSettings {
   commissionPct: number;
   walkInCommissionPct: number;
   minBookingHours: number; // platform floor
@@ -38,7 +39,7 @@ export class PricingService {
       create: { id: 'singleton' },
       update: {},
     });
-    const basis: GstBasis = s.gstHourlyBasis === 'charged_amount' ? 'charged_amount' : 'room_day_price';
+    const basis: GstBasis = s.gstHourlyBasis === 'room_day_price' ? 'room_day_price' : 'charged_amount';
     return {
       commissionPct: Number(s.commissionPct),
       walkInCommissionPct: Number(s.walkInCommissionPct),
@@ -52,6 +53,8 @@ export class PricingService {
       gstLowPct: Number(s.gstLowPct),
       gstHighPct: Number(s.gstHighPct),
       gstHourlyBasis: basis,
+      tcsPct: Number(s.tcsPct),
+      commissionGstPct: Number(s.commissionGstPct),
       festivalMaxRaisePct: s.festivalMaxRaisePct,
       festivalPresetPercents: [...(s.festivalPresetPercents ?? [])].sort((a, b) => a - b),
     };
@@ -78,8 +81,13 @@ export class PricingService {
     return quote(room, hours, cfg, opts.walkIn ? cfg.walkInCommissionPct : cfg.commissionPct);
   }
 
-  quoteWith(cfg: PricingConfig, room: PricingRoom, hours: number, opts: { walkIn?: boolean } = {}): Quote {
-    return quote(room, hours, cfg, opts.walkIn ? cfg.walkInCommissionPct : cfg.commissionPct);
+  /**
+   * A price with this config. `gstFree`: a walk-in at a hotel that isn't
+   * registered for GST, which can't charge GST on its own sales.
+   */
+  quoteWith(cfg: PricingConfig, room: PricingRoom, hours: number, opts: { walkIn?: boolean; gstFree?: boolean } = {}): Quote {
+    const gst = opts.gstFree ? { ...cfg, gstLowPct: 0, gstHighPct: 0 } : cfg;
+    return quote(room, hours, gst, opts.walkIn ? cfg.walkInCommissionPct : cfg.commissionPct);
   }
 
   extensionWith(

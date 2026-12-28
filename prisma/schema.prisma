@@ -270,6 +270,9 @@ model Property {
   // Platform commission for this hotel's app bookings, set by the super admin.
   // Null = the platform default (PlatformSettings.commissionPct).
   commissionPctOverride Decimal? @map("commission_pct_override") @db.Decimal(5, 2)
+  // GST registration (super admin keeps it): a registered hotel pays the GST
+  // on its app bookings; otherwise EzyHotels pays under section 9(5).
+  gstRegistered         Boolean  @default(false) @map("gst_registered")
 
   // --- M11: per-hour pricing, desk and house settings ---
   // Minutes the room stays blocked after every check-out for cleaning.
@@ -649,11 +652,16 @@ model Booking {
 
   // M11: room stays blocked until this instant (check-out + cleaning buffer).
   // Every availability/overlap check uses [checkInAt, blockedUntil).
-  blockedUntil    DateTime @map("blocked_until")
-  fullDays        Int      @default(0) @map("full_days")
-  extraHours      Int      @default(0) @map("extra_hours")
-  gstRatePct      Decimal  @default(18.00) @map("gst_rate_pct") @db.Decimal(5, 2)
-  pricingSnapshot Json?    @map("pricing_snapshot")
+  blockedUntil       DateTime      @map("blocked_until")
+  fullDays           Int           @default(0) @map("full_days")
+  extraHours         Int           @default(0) @map("extra_hours")
+  gstRatePct         Decimal       @default(18.00) @map("gst_rate_pct") @db.Decimal(5, 2)
+  // Who owes the guest's GST (null: booked before the Dec 28 GST rules),
+  // TCS withheld from the hotel, and GST on the commission.
+  gstLiability       GstLiability? @map("gst_liability")
+  tcsPaise           Int           @default(0) @map("tcs_paise")
+  commissionGstPaise Int           @default(0) @map("commission_gst_paise")
+  pricingSnapshot    Json?         @map("pricing_snapshot")
 
   // M11: desk check-in details. Room numbers are assigned at check-in, in
   // check-in order (never in advance) so the count-based capacity check stays
@@ -1021,12 +1029,20 @@ model Payment {
 
 // Double-entry accounts. Every posted transaction must net to zero across its
 // entries (enforced in LedgerService.post).
+enum GstLiability {
+  hotel // the hotel is registered (or it's a walk-in): it pays the GST
+  ezyhotels // section 9(5): EzyHotels pays for an unregistered hotel
+
+  @@schema("bookings")
+}
+
 enum LedgerAccount {
   guest_clearing // money received from the guest (asset/clearing)
   owner_payable // amount owed to the property owner (liability)
   platform_commission // platform revenue (income)
   gst_payable // GST collected, owed to govt (liability, pass-through)
   tds_payable // TDS withheld on payout, owed to govt (liability)
+  tcs_payable // GST TCS (section 52) withheld from hotels, owed to govt
   bank_settlement // funds sent out to owner bank (asset/clearing)
   hotel_collected // M11: money taken at the hotel desk, held by the hotel
 
@@ -1252,20 +1268,23 @@ model PayoutBatch {
 }
 
 model PayoutItem {
-  id               String           @id @default(uuid()) @db.Uuid
-  batchId          String           @map("batch_id") @db.Uuid
-  propertyId       String           @map("property_id") @db.Uuid
-  ownerId          String           @map("owner_id") @db.Uuid
-  status           PayoutItemStatus @default(pending)
-  bookingCount     Int              @default(0) @map("booking_count")
-  grossAmountPaise Int              @default(0) @map("gross_amount_paise")
-  tdsPaise         Int              @default(0) @map("tds_paise")
-  netAmountPaise   Int              @default(0) @map("net_amount_paise")
-  holdReason       String?          @map("hold_reason")
-  bankRef          String?          @map("bank_ref")
-  releasedAt       DateTime?        @map("released_at")
-  createdAt        DateTime         @default(now()) @map("created_at")
-  updatedAt        DateTime         @updatedAt @map("updated_at")
+  id                 String           @id @default(uuid()) @db.Uuid
+  batchId            String           @map("batch_id") @db.Uuid
+  propertyId         String           @map("property_id") @db.Uuid
+  ownerId            String           @map("owner_id") @db.Uuid
+  status             PayoutItemStatus @default(pending)
+  bookingCount       Int              @default(0) @map("booking_count")
+  grossAmountPaise   Int              @default(0) @map("gross_amount_paise")
+  tdsPaise           Int              @default(0) @map("tds_paise")
+  gstToHotelPaise    Int              @default(0) @map("gst_to_hotel_paise")
+  commissionGstPaise Int              @default(0) @map("commission_gst_paise")
+  tcsPaise           Int              @default(0) @map("tcs_paise")
+  netAmountPaise     Int              @default(0) @map("net_amount_paise")
+  holdReason         String?          @map("hold_reason")
+  bankRef            String?          @map("bank_ref")
+  releasedAt         DateTime?        @map("released_at")
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
 
   batch    PayoutBatch         @relation(fields: [batchId], references: [id])
   bookings PayoutBookingLink[]
@@ -1279,12 +1298,15 @@ model PayoutItem {
 }
 
 model PayoutBookingLink {
-  id              String   @id @default(uuid()) @db.Uuid
-  payoutItemId    String   @map("payout_item_id") @db.Uuid
-  bookingId       String   @unique @map("booking_id") @db.Uuid
-  ownerGrossPaise Int      @map("owner_gross_paise")
-  tdsPaise        Int      @map("tds_paise")
-  createdAt       DateTime @default(now()) @map("created_at")
+  id                 String   @id @default(uuid()) @db.Uuid
+  payoutItemId       String   @map("payout_item_id") @db.Uuid
+  bookingId          String   @unique @map("booking_id") @db.Uuid
+  ownerGrossPaise    Int      @map("owner_gross_paise")
+  tdsPaise           Int      @map("tds_paise")
+  gstToHotelPaise    Int      @default(0) @map("gst_to_hotel_paise")
+  commissionGstPaise Int      @default(0) @map("commission_gst_paise")
+  tcsPaise           Int      @default(0) @map("tcs_paise")
+  createdAt          DateTime @default(now()) @map("created_at")
 
   item PayoutItem @relation(fields: [payoutItemId], references: [id])
 
@@ -1315,7 +1337,11 @@ model PlatformSettings {
   gstHighPct              Decimal  @default(18.00) @map("gst_high_pct") @db.Decimal(5, 2)
   // room_day_price: test the room's full-day price against the threshold
   // charged_amount: test the per-day amount actually charged
-  gstHourlyBasis          String   @default("room_day_price") @map("gst_hourly_basis") @db.VarChar(20)
+  gstHourlyBasis          String   @default("charged_amount") @map("gst_hourly_basis") @db.VarChar(20)
+  // Government norms (CA, Dec 28): TCS under section 52 on app bookings at
+  // registered hotels, and GST on EzyHotels' commission to the hotel.
+  tcsPct                  Decimal  @default(0.50) @map("tcs_pct") @db.Decimal(5, 2)
+  commissionGstPct        Decimal  @default(18.00) @map("commission_gst_pct") @db.Decimal(5, 2)
   walkInCommissionPct     Decimal  @default(0.00) @map("walk_in_commission_pct") @db.Decimal(5, 2)
   // Festival prices: the most a festival price may be above normal, and the
   // ready-made increases owners pick from (percent, each at most the limit).
