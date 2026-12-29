@@ -94,7 +94,8 @@ export class StorageService {
     if (this.publicBaseUrl || !this.storageHost) return null;
     let parsed: URL;
     try { parsed = new URL(url); } catch { return null; }
-    if (parsed.host !== this.storageHost) return null;
+    // A signed link (upload or download) has a query string: leave it alone.
+    if (parsed.host !== this.storageHost || parsed.search || parsed.hash) return null;
     const match = /(?:^|\/)properties\/([0-9a-f-]{36})\/photo\/([0-9a-f-]{36}\.(?:jpg|jpeg|png|webp))$/i.exec(parsed.pathname);
     if (!match) return null;
     try {

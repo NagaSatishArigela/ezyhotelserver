@@ -41,6 +41,8 @@ describe('hotel photo links', () => {
     expect(s.servedPhotoUrl(`https://picsum.photos/seed/x/1200/800.jpg`)).toBeNull();
     expect(s.servedPhotoUrl(`https://evil.example/properties/${P}/photo/${F}`)).toBeNull();
     expect(s.servedPhotoUrl('not a url')).toBeNull();
+    // A presigned upload link must reach storage untouched.
+    expect(s.servedPhotoUrl(`https://acct.r2.cloudflarestorage.com/ezyhotels-staging/properties/${P}/photo/${F}?X-Amz-Signature=abc`)).toBeNull();
     expect(storage({ S3_PUBLIC_BASE_URL: 'https://cdn.example.test' }).servedPhotoUrl(
       `https://acct.r2.cloudflarestorage.com/properties/${P}/photo/${F}`,
     )).toBeNull();
@@ -54,6 +56,8 @@ describe('hotel photo links', () => {
     expect(out.items[0].primaryImageUrl).toBe(`https://api.example.test/media/photos/${P}/${F}`);
     expect(out.items[0].photos[0].url).toBe(`https://api.example.test/media/photos/${P}/${F}`);
     expect(out.items[0].when).toBeInstanceOf(Date);
+    const presign = { uploadUrl: `${old}?X-Amz-Signature=abc`, url: `https://api.example.test/media/photos/${P}/${F}` };
+    expect(await lastValueFrom(interceptor.intercept({} as never, { handle: () => of(presign) }))).toBe(presign);
     const untouched = { a: 'https://picsum.photos/x.jpg', n: 3 };
     expect(await lastValueFrom(interceptor.intercept({} as never, { handle: () => of(untouched) }))).toBe(untouched);
   });
