@@ -48,6 +48,18 @@ describe('hotel photo links', () => {
     )).toBeNull();
   });
 
+  it('an R2 S3-API address in S3_PUBLIC_BASE_URL is not public: photos are still served by the API', () => {
+    const s = storage({ S3_PUBLIC_BASE_URL: 'https://acct.r2.cloudflarestorage.com' });
+    expect(s.photoUrl(`properties/${P}/photo/${F}`)).toBe(`https://api.example.test/media/photos/${P}/${F}`);
+    expect(s.servedPhotoUrl(`https://acct.r2.cloudflarestorage.com/properties/${P}/photo/${F}`)).toBe(
+      `https://api.example.test/media/photos/${P}/${F}`,
+    );
+    // Any R2 S3-API host, even another account's address than S3_ENDPOINT's.
+    expect(storage({ S3_ENDPOINT: 'https://minio.example.test/b' }).servedPhotoUrl(
+      `https://other.r2.cloudflarestorage.com/properties/${P}/photo/${F}`,
+    )).toBe(`https://api.example.test/media/photos/${P}/${F}`);
+  });
+
   it('the response interceptor swaps old links anywhere in a JSON body', async () => {
     const interceptor = new PhotoUrlInterceptor(storage());
     const old = `https://acct.r2.cloudflarestorage.com/properties/${P}/photo/${F}`;

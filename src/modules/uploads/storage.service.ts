@@ -12,6 +12,16 @@ const EXT_MAP: Record<string, string> = {
   'application/pdf': '.pdf',
 };
 
+/** An address on R2's S3 API host, which needs a signature to read. */
+function isPrivateStorageUrl(value: string): boolean {
+  if (!value) return false;
+  try {
+    return new URL(value).hostname.toLowerCase().endsWith('.r2.cloudflarestorage.com');
+  } catch {
+    return false;
+  }
+}
+
 const PHOTO_KEY = /^properties\/([0-9a-f-]{36})\/photo\/([0-9a-f-]{36}\.(?:jpg|png|webp))$/;
 
 export interface PresignedUpload {
@@ -33,7 +43,11 @@ export class StorageService {
   constructor(private readonly config: ConfigService) {
     const endpointValue = this.config.get<string>('S3_ENDPOINT', '').trim();
     this.bucket = this.config.get<string>('S3_BUCKET', 'ezyhotels-staging').trim();
-    this.publicBaseUrl = this.config.get<string>('S3_PUBLIC_BASE_URL', '').trim().replace(/\/$/, '');
+    // An R2 S3-API address (<account>.r2.cloudflarestorage.com) is never
+    // public, even when it is put in S3_PUBLIC_BASE_URL: treat that as unset,
+    // so photos are served by the API instead of as broken links.
+    const publicBase = this.config.get<string>('S3_PUBLIC_BASE_URL', '').trim().replace(/\/$/, '');
+    this.publicBaseUrl = isPrivateStorageUrl(publicBase) ? '' : publicBase;
 
     this.storageHost = '';
     if (endpointValue) {
@@ -91,11 +105,12 @@ export class StorageService {
    * link, or null when the link is fine as it is.
    */
   servedPhotoUrl(url: string): string | null {
-    if (this.publicBaseUrl || !this.storageHost) return null;
+    if (this.publicBaseUrl) return null;
     let parsed: URL;
     try { parsed = new URL(url); } catch { return null; }
     // A signed link (upload or download) has a query string: leave it alone.
-    if (parsed.host !== this.storageHost || parsed.search || parsed.hash) return null;
+    const privateHost = parsed.host === this.storageHost || isPrivateStorageUrl(url);
+    if (!privateHost || parsed.search || parsed.hash) return null;
     const match = /(?:^|\/)properties\/([0-9a-f-]{36})\/photo\/([0-9a-f-]{36}\.(?:jpg|jpeg|png|webp))$/i.exec(parsed.pathname);
     if (!match) return null;
     try {
