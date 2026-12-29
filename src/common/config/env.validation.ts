@@ -1,13 +1,12 @@
 /**
  * Boot-time configuration checks. Wired into ConfigModule.forRoot({ validate })
  * so the app refuses to start in production with unsafe settings (fail closed).
- * Outside production only the sandbox-payment rule is enforced (M5), so local
- * dev and tests keep working with the .env.example placeholders.
+ * Nothing is enforced outside production, so local dev and tests keep working
+ * with the .env.example placeholders. Payment settings never stop the server
+ * (see paymentGatewayChoice): checkout is switched off instead.
  *
  * Pure function, no Nest imports, so it can be unit tested on its own.
  */
-
-import { sandboxProblem } from '../../modules/finance/gateway/sandbox-policy';
 
 type Env = Record<string, unknown>;
 
@@ -35,13 +34,9 @@ function checkSecret(env: Env, key: string, problems: string[]): string {
 export function productionConfigProblems(env: Env): string[] {
   const problems: string[] = [];
 
-  // Payments must never use the sandbox (it confirms bookings with no money).
-  // With no real provider configured, checkout is disabled instead (develop's
-  // DisabledPaymentGateway), so an unset PAYMENT_PROVIDER is allowed.
-  const provider = str(env, 'PAYMENT_PROVIDER').toLowerCase();
-  if (provider === 'sandbox') {
-    problems.push('PAYMENT_PROVIDER=sandbox is not allowed in production');
-  }
+  // Payment settings never stop the server: the sandbox never runs in
+  // production, and a provider that can't run switches checkout off instead
+  // (paymentGatewayChoice in finance/gateway/sandbox-policy).
 
   const jwtAccess = checkSecret(env, 'JWT_ACCESS_SECRET', problems);
   const jwtRefresh = checkSecret(env, 'JWT_REFRESH_SECRET', problems);
@@ -83,13 +78,6 @@ export function productionConfigProblems(env: Env): string[] {
 
 /** ConfigModule `validate` hook: throws in production when anything is unsafe. */
 export function validateEnv(env: Env): Env {
-  // M5: outside production the sandbox gateway is opt-in beyond dev/test and
-  // never runs with the built-in secret there.
-  const provider = str(env, 'PAYMENT_PROVIDER').toLowerCase() || 'sandbox';
-  if (str(env, 'NODE_ENV') !== 'production' && provider === 'sandbox') {
-    const problem = sandboxProblem(env);
-    if (problem) throw new Error(`Refusing to start: ${problem}`);
-  }
   if (str(env, 'NODE_ENV') === 'production') {
     const problems = productionConfigProblems(env);
     if (problems.length > 0) {
