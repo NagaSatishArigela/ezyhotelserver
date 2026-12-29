@@ -1,6 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { SandboxPaymentsGuard } from '../../../../common/guards/sandbox-payments.guard';
-import { DEV_SANDBOX_SECRET, sandboxPaymentsAllowed, sandboxSecret } from '../sandbox-policy';
+import { DEV_SANDBOX_SECRET, paymentGatewayChoice, sandboxPaymentsAllowed, sandboxSecret } from '../sandbox-policy';
 
 describe('sandbox payment policy (M5)', () => {
   it('allowed in development/test, opt-in elsewhere, never in production', () => {
@@ -27,4 +27,32 @@ describe('sandbox payment policy (M5)', () => {
     expect(guard({ NODE_ENV: 'staging', ALLOW_SANDBOX_PAYMENTS: 'true' }).canActivate()).toBe(true);
     expect(() => guard({ NODE_ENV: 'production', ALLOW_SANDBOX_PAYMENTS: 'true' }).canActivate()).toThrow(NotFoundException);
   });
+
+  describe('paymentGatewayChoice: a payment setting never stops the server', () => {
+    const disabled = (env: Record<string, string>) => paymentGatewayChoice(env).kind === 'disabled';
+
+    it('runs the sandbox only where it is allowed', () => {
+      expect(paymentGatewayChoice({ NODE_ENV: 'test' })).toEqual({ kind: 'sandbox', secret: DEV_SANDBOX_SECRET });
+      expect(paymentGatewayChoice({ NODE_ENV: 'development', PAYMENT_PROVIDER: 'sandbox' }).kind).toBe('sandbox');
+      expect(
+        paymentGatewayChoice({ NODE_ENV: 'staging', ALLOW_SANDBOX_PAYMENTS: 'true', SANDBOX_PAYMENT_SECRET: 'private-staging' }),
+      ).toEqual({ kind: 'sandbox', secret: 'private-staging' });
+    });
+
+    it('switches checkout off instead of crashing (the staging crash of Dec 29)', () => {
+      expect(disabled({ NODE_ENV: 'production', PAYMENT_PROVIDER: 'sandbox' })).toBe(true);
+      expect(disabled({ NODE_ENV: 'production', PAYMENT_PROVIDER: 'sandbox', ALLOW_SANDBOX_PAYMENTS: 'true', SANDBOX_PAYMENT_SECRET: 'x' })).toBe(true);
+      expect(disabled({ NODE_ENV: 'production' })).toBe(true);
+      expect(disabled({ NODE_ENV: 'staging', PAYMENT_PROVIDER: 'sandbox' })).toBe(true);
+      expect(disabled({ NODE_ENV: 'staging', ALLOW_SANDBOX_PAYMENTS: 'true' })).toBe(true);
+      expect(disabled({ NODE_ENV: 'staging', ALLOW_SANDBOX_PAYMENTS: 'true', SANDBOX_PAYMENT_SECRET: DEV_SANDBOX_SECRET })).toBe(true);
+      expect(disabled({ NODE_ENV: 'production', PAYMENT_PROVIDER: 'razorpay' })).toBe(true);
+      expect(disabled({ NODE_ENV: 'production', PAYMENT_PROVIDER: 'disabled' })).toBe(true);
+      expect(paymentGatewayChoice({ NODE_ENV: 'production', PAYMENT_PROVIDER: 'Sandbox' })).toEqual({
+        kind: 'disabled',
+        reason: 'the sandbox gateway never runs with NODE_ENV=production',
+      });
+    });
+  });
 });
+

@@ -51,3 +51,31 @@ export function sandboxSecret(env: Env): string {
   if (problem) throw new Error(problem);
   return s(env, 'SANDBOX_PAYMENT_SECRET') || DEV_SANDBOX_SECRET;
 }
+
+/**
+ * Which payment gateway to run with, decided once at boot. A setting that
+ * can't run the sandbox (production, a staging box without the opt-in, a
+ * missing secret) or names a provider that has no adapter yet never stops
+ * the server: checkout is switched off instead, which takes no money and
+ * confirms no booking, so it is always the safe fallback.
+ */
+export type GatewayChoice =
+  | { kind: 'sandbox'; secret: string }
+  | { kind: 'disabled'; reason: string };
+
+export function paymentGatewayChoice(env: Env): GatewayChoice {
+  const production = s(env, 'NODE_ENV').toLowerCase() === 'production';
+  const provider = s(env, 'PAYMENT_PROVIDER').toLowerCase() || (production ? 'disabled' : 'sandbox');
+  if (provider === 'disabled') {
+    return { kind: 'disabled', reason: 'PAYMENT_PROVIDER is not set to a real provider' };
+  }
+  if (provider === 'sandbox') {
+    if (production) {
+      return { kind: 'disabled', reason: 'the sandbox gateway never runs with NODE_ENV=production' };
+    }
+    const problem = sandboxProblem(env);
+    if (problem) return { kind: 'disabled', reason: problem };
+    return { kind: 'sandbox', secret: s(env, 'SANDBOX_PAYMENT_SECRET') || DEV_SANDBOX_SECRET };
+  }
+  return { kind: 'disabled', reason: `PAYMENT_PROVIDER=${provider} has no adapter yet` };
+}
