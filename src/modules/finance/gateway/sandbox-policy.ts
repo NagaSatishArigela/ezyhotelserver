@@ -12,6 +12,8 @@
  * built-in development default (anyone could sign fake payments with it).
  */
 
+import { stagingMode, stagingSandboxSecret } from '../../../common/config/staging-mode';
+
 export const DEV_SANDBOX_SECRET = 'sandbox_dev_secret';
 
 type Env = Record<string, unknown>;
@@ -27,6 +29,7 @@ export function isDevOrTest(env: Env): boolean {
 }
 
 export function sandboxPaymentsAllowed(env: Env): boolean {
+  if (stagingMode(env)) return true;
   if (s(env, 'NODE_ENV').toLowerCase() === 'production') return false;
   return isDevOrTest(env) || s(env, 'ALLOW_SANDBOX_PAYMENTS').toLowerCase() === 'true';
 }
@@ -64,6 +67,9 @@ export type GatewayChoice =
   | { kind: 'disabled'; reason: string };
 
 export function paymentGatewayChoice(env: Env): GatewayChoice {
+  if (stagingMode(env) && s(env, 'PAYMENT_PROVIDER').toLowerCase() !== 'disabled') {
+    return { kind: 'sandbox', secret: stagingSandboxSecret(env) };
+  }
   const production = s(env, 'NODE_ENV').toLowerCase() === 'production';
   const provider = s(env, 'PAYMENT_PROVIDER').toLowerCase() || (production ? 'disabled' : 'sandbox');
   if (provider === 'disabled') {

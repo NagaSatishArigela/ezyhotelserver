@@ -8,6 +8,8 @@
  * Pure function, no Nest imports, so it can be unit tested on its own.
  */
 
+import { stagingConflicts } from './staging-mode';
+
 type Env = Record<string, unknown>;
 
 const PLACEHOLDER_PREFIX = 'change-me';
@@ -78,6 +80,10 @@ export function productionConfigProblems(env: Env): string[] {
 
 /** ConfigModule `validate` hook: throws in production when anything is unsafe. */
 export function validateEnv(env: Env): Env {
+  const conflicts = stagingConflicts(env);
+  if (conflicts.length > 0) {
+    throw new Error(`Refusing to start:\n - ${conflicts.join('\n - ')}`);
+  }
   if (str(env, 'NODE_ENV') === 'production') {
     const problems = productionConfigProblems(env);
     if (problems.length > 0) {

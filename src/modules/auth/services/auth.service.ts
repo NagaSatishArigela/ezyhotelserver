@@ -443,6 +443,21 @@ export class AuthService {
     return { message: 'Logged out successfully' };
   }
 
+  /**
+   * Staging only: start a session for a demo account without its password.
+   * DemoController checks staging mode and limits it to the demo e-mails.
+   */
+  async signInDemoAccount(
+    email: string,
+    metadata?: SessionMetadata,
+  ): Promise<{ user: PublicUser; tokens: AuthTokens }> {
+    const user = await this.users.findByEmail(email);
+    if (!user || user.status !== UserStatus.active) throw new UnauthorizedException('Demo account is not ready yet');
+    const tokens = await this.issueAndStoreTokens(user, metadata);
+    this.logger.log({ event: 'auth.demo_login', userId: user.id, globalRole: user.globalRole });
+    return { user: this.toPublicUser(user), tokens };
+  }
+
   private async issueAndStoreTokens(
     user: User,
     metadata?: SessionMetadata,

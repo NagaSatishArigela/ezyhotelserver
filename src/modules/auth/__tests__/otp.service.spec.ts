@@ -105,6 +105,19 @@ describe(OtpService.name, () => {
     });
   });
 
+  it('returns the OTP on a staging server (STAGING_MODE=true) even with NODE_ENV=production', async () => {
+    const multi = createMultiMock();
+    redis.multi.mockReturnValue(multi);
+    config.get.mockImplementation((key: string) => {
+      if (key === 'NODE_ENV') return 'production';
+      if (key === 'STAGING_MODE') return 'true';
+      return undefined;
+    });
+
+    const result = await service.send('9876543210');
+    expect(result.otp).toEqual(expect.stringMatching(/^\d{6}$/));
+  });
+
   it('enforces resend cooldown', async () => {
     redis.set.mockResolvedValue(null);
     redis.ttl.mockResolvedValue(20);

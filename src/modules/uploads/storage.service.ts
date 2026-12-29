@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -11,6 +11,8 @@ const EXT_MAP: Record<string, string> = {
   'image/webp': '.webp',
   'application/pdf': '.pdf',
 };
+
+const PHOTO_KEY = /^properties\/([0-9a-f-]{36})\/photo\/([0-9a-f-]{36}\.(?:jpg|png|webp))$/;
 
 export interface PresignedUpload {
   key: string;
@@ -26,11 +28,17 @@ export class StorageService {
   private readonly bucket: string;
   private readonly publicBaseUrl: string;
   private readonly presignExpiresIn = 900;
+  private readonly storageHost: string;
 
   constructor(private readonly config: ConfigService) {
     const endpointValue = this.config.get<string>('S3_ENDPOINT', '').trim();
     this.bucket = this.config.get<string>('S3_BUCKET', 'ezyhotels-staging').trim();
     this.publicBaseUrl = this.config.get<string>('S3_PUBLIC_BASE_URL', '').trim().replace(/\/$/, '');
+
+    this.storageHost = '';
+    if (endpointValue) {
+      try { this.storageHost = new URL(endpointValue).host; } catch { /* checked again below */ }
+    }
 
     if (!endpointValue || !this.config.get<string>('S3_ACCESS_KEY_ID') || !this.config.get<string>('S3_SECRET_ACCESS_KEY')) {
       this.client = null;
@@ -55,10 +63,62 @@ export class StorageService {
     // private bucket is provisioned. Set S3_PRIVATE_BUCKET later to split it.
     return this.config.get<string>('S3_PRIVATE_BUCKET', '').trim() || this.bucket;
   }
-  private documentBase(): string {
+  private apiBase(): string {
     const base = (this.config.get<string>('API_PUBLIC_URL', '').trim() || 'https://ezyhotelserver-production.up.railway.app').replace(/\/$/, '');
     if (!base || !/^https?:\/\//.test(base)) throw new ServiceUnavailableException('Document API URL is not configured');
-    return base + '/uploads/documents';
+    return base;
+  }
+  private documentBase(): string {
+    return this.apiBase() + '/uploads/documents';
+  }
+
+  /**
+   * Where a hotel photo is served from. With S3_PUBLIC_BASE_URL set (a public
+   * bucket or CDN), straight from there. Otherwise the bucket is private, so
+   * the API serves it at /media/photos/... (MediaController) and no bucket
+   * setting is needed.
+   */
+  photoUrl(key: string): string {
+    if (this.publicBaseUrl) return `${this.publicBaseUrl}/${key}`;
+    const match = PHOTO_KEY.exec(key);
+    if (!match) return endpointForObject(this.config, this.bucket, key);
+    return `${this.apiBase()}/media/photos/${match[1]}/${match[2]}`;
+  }
+
+  /**
+   * A photo link saved before photos were served by the API points at the
+   * private bucket and does not open. Returns the served link for such a
+   * link, or null when the link is fine as it is.
+   */
+  servedPhotoUrl(url: string): string | null {
+    if (this.publicBaseUrl || !this.storageHost) return null;
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return null; }
+    if (parsed.host !== this.storageHost) return null;
+    const match = /(?:^|\/)properties\/([0-9a-f-]{36})\/photo\/([0-9a-f-]{36}\.(?:jpg|jpeg|png|webp))$/i.exec(parsed.pathname);
+    if (!match) return null;
+    try {
+      return `${this.apiBase()}/media/photos/${match[1]}/${match[2]}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The photo's bytes, for the public /media/photos route. */
+  async openPhoto(propertyId: string, file: string): Promise<{ body: NodeJS.ReadableStream; contentType: string; length?: number }> {
+    if (!this.client) throw new ServiceUnavailableException('Object storage is not configured');
+    if (!/^[0-9a-f-]{36}$/i.test(propertyId) || !/^[0-9a-f-]{36}\.(jpg|jpeg|png|webp)$/i.test(file)) throw new NotFoundException();
+    try {
+      const object = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: `properties/${propertyId}/photo/${file}` }));
+      const contentType = object.ContentType ?? '';
+      if (!object.Body || !contentType.startsWith('image/')) throw new NotFoundException();
+      return { body: object.Body as NodeJS.ReadableStream, contentType, length: object.ContentLength };
+    } catch (err) {
+      if (err instanceof NotFoundException) throw err;
+      const name = (err as { name?: string }).name;
+      if (name === 'NoSuchKey' || name === 'NotFound') throw new NotFoundException();
+      throw err;
+    }
   }
   private documentKey(propertyId: string, file: string): string {
     if (!/^[0-9a-f-]{36}\.(pdf|jpg|png|webp)$/.test(file)) throw new BadRequestException('Invalid document reference');
@@ -117,7 +177,7 @@ export class StorageService {
     return {
       key,
       uploadUrl,
-      url: dto.kind === 'document' ? this.documentBase() + '/' + dto.propertyId + '/' + key.split('/').pop() : this.publicBaseUrl ? `${this.publicBaseUrl}/${key}` : `${endpointForObject(this.config, this.bucket, key)}`,
+      url: dto.kind === 'document' ? this.documentBase() + '/' + dto.propertyId + '/' + key.split('/').pop() : this.photoUrl(key),
       expiresIn: this.presignExpiresIn,
     };
   }
