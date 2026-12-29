@@ -31,6 +31,8 @@ import { paymentGatewayChoice } from './gateway/sandbox-policy';
           PAYMENT_PROVIDER: config.get<string>('PAYMENT_PROVIDER'),
           ALLOW_SANDBOX_PAYMENTS: config.get<string>('ALLOW_SANDBOX_PAYMENTS'),
           SANDBOX_PAYMENT_SECRET: config.get<string>('SANDBOX_PAYMENT_SECRET'),
+          STAGING_MODE: config.get<string>('STAGING_MODE'),
+          JWT_ACCESS_SECRET: config.get<string>('JWT_ACCESS_SECRET'),
         });
         if (choice.kind === 'sandbox') return new SandboxPaymentGateway(choice.secret);
         // case 'razorpay': return new RazorpayPaymentGateway(config); // pilot

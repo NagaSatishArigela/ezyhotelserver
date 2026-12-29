@@ -25,6 +25,7 @@ import { FinanceModule } from './modules/finance/finance.module';
 import { TeamModule } from './modules/team/team.module';
 import { validateEnv } from './common/config/env.validation';
 import { DeskModule } from './modules/desk/desk.module';
+import { DemoModule } from './modules/demo/demo.module';
 
 @Module({
   imports: [
@@ -71,6 +72,7 @@ import { DeskModule } from './modules/desk/desk.module';
     SupportModule,
     UploadsModule,
     TeamModule,
+    DemoModule,
   ],
   providers: [
     {

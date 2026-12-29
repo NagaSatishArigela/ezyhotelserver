@@ -1,3 +1,4 @@
+import { stagingMode } from '../../../common/config/staging-mode';
 import {
   BadRequestException,
   HttpException,
@@ -168,9 +169,11 @@ export class OtpService {
       resendAfter: OTP_RESEND_COOLDOWN_SECONDS,
     };
 
+    // Staging has no SMS gateway: the code comes back so testers can sign up.
     if (
-      this.config.get<string>('NODE_ENV') !== 'production' &&
-      this.config.get<string>('OTP_EXPOSE_IN_RESPONSE') === 'true'
+      stagingMode({ STAGING_MODE: this.config.get<string>('STAGING_MODE') }) ||
+      (this.config.get<string>('NODE_ENV') !== 'production' &&
+        this.config.get<string>('OTP_EXPOSE_IN_RESPONSE') === 'true')
     ) {
       response.otp = otp;
     }

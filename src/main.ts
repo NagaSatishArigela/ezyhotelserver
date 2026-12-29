@@ -1,3 +1,4 @@
+import { DemoSeedService } from './modules/demo/demo-seed.service';
 import { publicUploads } from './modules/uploads/public-uploads.middleware';
 import { join } from 'path';
 import { ValidationPipe } from '@nestjs/common';
@@ -82,7 +83,10 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  await app.listen(config.get<number>('PORT', 4000));
+  const port = Number(config.get<number>('PORT', 4000));
+  await app.listen(port);
+  // STAGING_MODE=true only: builds the demo accounts and hotels in the background.
+  app.get(DemoSeedService).startAfterListen(port);
 }
 
 void bootstrap();
