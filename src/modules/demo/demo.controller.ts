@@ -8,9 +8,12 @@ import { stagingMode } from '../../common/config/staging-mode';
 import { AuthService } from '../auth/services/auth.service';
 import { DEMO_ACCOUNTS, DEMO_PORTAL_ROLES } from './demo-data';
 
+/** Portal roles, plus the website's demo guest (not listed on the portal). */
+const DEMO_LOGIN_KEYS = [...DEMO_PORTAL_ROLES.map((r) => r.key), 'guest'];
+
 class DemoLoginDto {
   @IsString()
-  @IsIn(DEMO_PORTAL_ROLES.map((r) => r.key))
+  @IsIn(DEMO_LOGIN_KEYS)
   role!: string;
 }
 
