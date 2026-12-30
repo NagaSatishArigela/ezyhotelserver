@@ -23,4 +23,11 @@ describe('demo sign-ins', () => {
     await c.login({ role: 'staff' }, request);
     expect(auth.signInDemoAccount).toHaveBeenCalledWith('frontdesk@ezyhotels.com', { device: 'jest', ip: '127.0.0.1' });
   });
+
+  it('sign in the website demo guest too, without listing it as a portal role', async () => {
+    const { c, auth } = controller(true);
+    expect(c.roles().map((r) => r.key)).not.toContain('guest');
+    await c.login({ role: 'guest' }, request);
+    expect(auth.signInDemoAccount).toHaveBeenCalledWith('guest@ezyhotels.com', { device: 'jest', ip: '127.0.0.1' });
+  });
 });
