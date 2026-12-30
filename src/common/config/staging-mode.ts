@@ -5,7 +5,8 @@
  *  - sandbox payments (fake money), with a sandbox secret derived from the
  *    server's own JWT secret when SANDBOX_PAYMENT_SECRET is not set;
  *  - the sign-up code in the OTP response, so no SMS gateway is needed;
- *  - demo accounts and hotels, built at start-up, and one-tap demo sign-ins.
+ *  - demo accounts and hotels, built at start-up, and one-tap demo sign-ins;
+ *  - CORS for the staging portal and website, on top of ALLOWED_ORIGINS.
  *
  * It works whatever NODE_ENV says (the image always sets production), so it
  * must never be set on the real production server. To make a mistake loud,
@@ -49,4 +50,13 @@ export function stagingSandboxSecret(env: Env): string {
   const base = s(env, 'JWT_ACCESS_SECRET');
   if (!base) throw new Error('STAGING_MODE=true needs JWT_ACCESS_SECRET (the sandbox secret is derived from it)');
   return createHmac('sha256', base).update('ezyhotels:staging:sandbox-payments').digest('hex');
+}
+
+/** The staging portal and website, which a staging server always lets in (CORS). */
+export const STAGING_WEB_ORIGINS = ['https://ezyhotels-portal.netlify.app', 'https://ezyhotelweb.vercel.app'] as const;
+
+/** ALLOWED_ORIGINS, plus the staging portal and website when STAGING_MODE=true. */
+export function corsOrigins(env: Env): string[] {
+  const listed = s(env, 'ALLOWED_ORIGINS').split(',').map((o) => o.trim().replace(/\/+$/, '')).filter((o) => o.length > 0);
+  return [...new Set(stagingMode(env) ? [...listed, ...STAGING_WEB_ORIGINS] : listed)];
 }

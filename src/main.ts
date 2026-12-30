@@ -11,6 +11,7 @@ import { AppModule } from './app.module';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { CacheControlInterceptor } from './common/interceptors/cache-control.interceptor';
+import { corsOrigins } from './common/config/staging-mode';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -37,11 +38,10 @@ async function bootstrap(): Promise<void> {
     }),
   );
 
-  const allowedOrigins = config
-    .get<string>('ALLOWED_ORIGINS', '')
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter((origin) => origin.length > 0);
+  const allowedOrigins = corsOrigins({
+    ALLOWED_ORIGINS: config.get<string>('ALLOWED_ORIGINS', ''),
+    STAGING_MODE: config.get<string>('STAGING_MODE'),
+  });
 
   app.enableCors({
     origin: (origin, callback) => {

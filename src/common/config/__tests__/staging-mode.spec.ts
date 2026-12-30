@@ -1,4 +1,4 @@
-import { stagingConflicts, stagingMode, stagingSandboxSecret } from '../staging-mode';
+import { corsOrigins, stagingConflicts, stagingMode, stagingSandboxSecret } from '../staging-mode';
 import { validateEnv } from '../env.validation';
 import { paymentGatewayChoice, sandboxPaymentsAllowed } from '../../../modules/finance/gateway/sandbox-policy';
 
@@ -44,5 +44,19 @@ describe('staging mode (STAGING_MODE=true)', () => {
 
   it('needs the JWT secret to derive the sandbox secret', () => {
     expect(() => stagingSandboxSecret({ STAGING_MODE: 'true' })).toThrow(/JWT_ACCESS_SECRET/);
+  });
+});
+
+describe('corsOrigins', () => {
+  it('is just ALLOWED_ORIGINS outside staging', () => {
+    expect(corsOrigins({ ALLOWED_ORIGINS: 'https://a.example, https://b.example/' })).toEqual(['https://a.example', 'https://b.example']);
+    expect(corsOrigins({})).toEqual([]);
+  });
+
+  it('adds the staging portal and website in staging mode, once each', () => {
+    expect(corsOrigins({ STAGING_MODE: 'true', ALLOWED_ORIGINS: 'https://ezyhotels-portal.netlify.app' })).toEqual([
+      'https://ezyhotels-portal.netlify.app',
+      'https://ezyhotelweb.vercel.app',
+    ]);
   });
 });
