@@ -1,4 +1,4 @@
-import { DirectoryQueryDto, UpdatePlatformUserDto, HotelStatusDto, HotelCommissionDto, HotelGstDto } from './dto/directory.dto';
+import { UsersQueryDto, OwnersQueryDto, PropertiesQueryDto, UpdatePlatformUserDto, HotelStatusDto, HotelCommissionDto, HotelGstDto } from './dto/directory.dto';
 import {
   Body, Controller, Get, HttpCode, HttpStatus,
   Param, ParseUUIDPipe, Patch, Post, Query, UseGuards,
@@ -25,9 +25,11 @@ import { SuperAdminService } from './super-admin.service';
 export class SuperAdminController {
   constructor(private readonly service: SuperAdminService) {}
 
-  @Get('users') users(@Query() query: DirectoryQueryDto) { return this.service.users(query); }
+  @Get('users') users(@Query() query: UsersQueryDto) { return this.service.users(query); }
+  @ApiOperation({ summary: 'Hotel owners and applicants, each with their hotels' })
+  @Get('owners') owners(@Query() query: OwnersQueryDto) { return this.service.owners(query); }
   @Patch('users/:id') updateUser(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: UpdatePlatformUserDto) { return this.service.updateUser(id, user.id, dto); }
-  @Get('properties') properties(@Query() query: DirectoryQueryDto) { return this.service.properties(query); }
+  @Get('properties') properties(@Query() query: PropertiesQueryDto) { return this.service.properties(query); }
   @ApiOperation({ summary: "Set a hotel's own commission rate, or null for the platform default" })
   @Patch('properties/:id/commission') hotelCommission(@Param('id', ParseUUIDPipe) id: string, @Body() dto: HotelCommissionDto) { return this.service.setHotelCommission(id, dto.commissionPct); }
 
