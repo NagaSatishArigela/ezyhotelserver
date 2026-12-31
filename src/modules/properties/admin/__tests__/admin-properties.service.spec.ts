@@ -69,6 +69,7 @@ describe(AdminPropertiesService.name, () => {
     findRoomTypes: jest.fn(),
     findPhotos: jest.fn(),
     createModerationLog: jest.fn(),
+    findOwnerContacts: jest.fn(),
   };
   const compliance = {
     getAdminSummary: jest.fn(),
@@ -82,6 +83,7 @@ describe(AdminPropertiesService.name, () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    repo.findOwnerContacts.mockResolvedValue(new Map([['owner-1', { name: 'Ravi Kumar', email: 'ravi@example.test', phone: '9876543210' }]]));
     service = new AdminPropertiesService(repo as never, compliance as never, events as never);
   });
 
@@ -98,6 +100,7 @@ describe(AdminPropertiesService.name, () => {
             id: 'prop-1',
             name: 'Sunrise Hotel',
             ownerId: 'owner-1',
+            owner: { name: 'Ravi Kumar', email: 'ravi@example.test', phone: '9876543210' },
             status: PropertyStatus.pending_review,
             submissionRef: 'PPH-2026-00001',
             submittedAt: now,
@@ -128,6 +131,7 @@ describe(AdminPropertiesService.name, () => {
 
       expect(result).toEqual({
         property,
+        owner: { name: 'Ravi Kumar', email: 'ravi@example.test', phone: '9876543210' },
         roomTypes: [],
         photos: [],
         compliance: adminComplianceSummary,

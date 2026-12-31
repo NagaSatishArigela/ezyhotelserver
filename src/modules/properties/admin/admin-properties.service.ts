@@ -18,10 +18,17 @@ import { RevisionItemDto } from './dto/request-revision.dto';
 
 const REVISION_CYCLE_CAP = 3;
 
+export interface OwnerContact {
+  name: string | null;
+  email: string;
+  phone: string;
+}
+
 export interface PropertyQueueItem {
   id: string;
   name: string;
   ownerId: string;
+  owner: OwnerContact | null;
   status: PropertyStatus;
   submissionRef: string | null;
   submittedAt: Date | null;
@@ -37,6 +44,7 @@ export interface PropertyQueueResult {
 
 export interface AdminPropertyDetail {
   property: Property;
+  owner: OwnerContact | null;
   roomTypes: RoomType[];
   photos: PropertyPhoto[];
   compliance: AdminComplianceSummary | null;
@@ -67,11 +75,13 @@ export class AdminPropertiesService {
       limit,
     );
 
+    const owners = await this.repo.findOwnerContacts(items.map((p) => p.ownerId));
     return {
       items: items.map((property) => ({
         id: property.id,
         name: property.name,
         ownerId: property.ownerId,
+        owner: owners.get(property.ownerId) ?? null,
         status: property.status,
         submissionRef: property.submissionRef,
         submittedAt: property.submittedAt,
@@ -86,13 +96,14 @@ export class AdminPropertiesService {
   /** GET /admin/properties/:id - full detail incl. decrypted compliance. */
   async getDetail(propertyId: string): Promise<AdminPropertyDetail> {
     const property = await this.findPropertyOrThrow(propertyId);
-    const [roomTypes, photos, compliance] = await Promise.all([
+    const [roomTypes, photos, compliance, owners] = await Promise.all([
       this.repo.findRoomTypes(propertyId),
       this.repo.findPhotos(propertyId),
       this.compliance.getAdminSummary(propertyId),
+      this.repo.findOwnerContacts([property.ownerId]),
     ]);
 
-    return { property, roomTypes, photos, compliance };
+    return { property, owner: owners.get(property.ownerId) ?? null, roomTypes, photos, compliance };
   }
 
   /** POST /admin/properties/:id/approve - emits `hotel.verified`. */

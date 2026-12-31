@@ -186,7 +186,7 @@ export class BookingsRepository {
   // never surfaces as an unhandled P2002 500 at insert time.
   async generateBookingRef(): Promise<string> {
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const ref = `PPH-B-${randomBytes(5).toString('hex').toUpperCase()}`;
+      const ref = `EZY-B-${randomBytes(5).toString('hex').toUpperCase()}`;
       const existing = await this.prisma.booking.findUnique({
         where: { bookingRef: ref },
         select: { id: true },
@@ -194,7 +194,7 @@ export class BookingsRepository {
       if (!existing) return ref;
     }
     // Astronomically unlikely to reach here; fall back to maximum entropy.
-    return `PPH-B-${randomBytes(8).toString('hex').toUpperCase()}`;
+    return `EZY-B-${randomBytes(8).toString('hex').toUpperCase()}`;
   }
 
   /**
