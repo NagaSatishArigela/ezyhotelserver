@@ -8,6 +8,10 @@ import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { AuthController } from './controllers/auth.controller';
 import { MeController } from './controllers/me.controller';
+import { AccountController } from './controllers/account.controller';
+import { PasswordResetController } from './controllers/password-reset.controller';
+import { AccountService } from './services/account.service';
+import { PasswordResetService } from './services/password-reset.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { PropertyRoleGuard } from './guards/property-role.guard';
 import { RolesGuard } from './guards/roles.guard';
@@ -25,8 +29,10 @@ import { JwtStrategy } from './strategies/jwt.strategy';
     PassportModule.register({ defaultStrategy: 'jwt' }),
     JwtModule.register({}),
   ],
-  controllers: [EmailVerificationController, AuthController, MeController, HotelTeamController],
+  controllers: [EmailVerificationController, AuthController, MeController, AccountController, PasswordResetController, HotelTeamController],
   providers: [
+    AccountService,
+    PasswordResetService,
     EmailVerificationService,
     PropertyAccessService,
     HotelTeamService,
