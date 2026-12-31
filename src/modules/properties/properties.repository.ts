@@ -400,17 +400,28 @@ export class PropertiesRepository {
   }
 
   /**
-   * `PPH-YYYY-NNNNN` per M1 spec Section 2.1. Sequential within the current
+   * `EZY-YYYY-NNNNN` (older properties keep their `PPH-` refs). Sequential within the current
    * year based on existing submission count - acceptable for M1 volumes
    * (collisions, if any, surface as a 500 via the `submissionRef` unique
    * constraint and can be retried by the caller).
    */
   async generateSubmissionRef(): Promise<string> {
     const year = new Date().getFullYear();
-    const prefix = `PPH-${year}-`;
+    const prefix = `EZY-${year}-`;
     const count = await this.prisma.property.count({
       where: { submissionRef: { startsWith: prefix } },
     });
     return `${prefix}${String(count + 1).padStart(5, '0')}`;
+  }
+
+  /** Owner names and contacts for the admin review screens (users live in the auth schema). */
+  async findOwnerContacts(ids: string[]): Promise<Map<string, { name: string | null; email: string; phone: string }>> {
+    const unique = [...new Set(ids)].filter(Boolean);
+    if (unique.length === 0) return new Map();
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: unique } },
+      select: { id: true, name: true, email: true, phone: true },
+    });
+    return new Map(users.map((u) => [u.id, { name: u.name, email: u.email, phone: u.phone }]));
   }
 }

@@ -44,7 +44,7 @@ export class DisputesRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   generateDisputeRef(): Promise<string> {
-    return Promise.resolve(`PPH-D-${randomBytes(4).toString('hex').toUpperCase()}`);
+    return Promise.resolve(`EZY-D-${randomBytes(4).toString('hex').toUpperCase()}`);
   }
 
   findById(id: string): Promise<Dispute | null> {
