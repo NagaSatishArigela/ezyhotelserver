@@ -515,6 +515,13 @@ export class AuthService {
    * For regular users (owners, guests) we only log the mismatch because mobile
    * users legitimately change IPs (cell towers, Wi-Fi/mobile switching).
    */
+  /**
+   * At renewal, compare the browser with the one that signed in. A changed IP
+   * address is normal (Wi-Fi to mobile data, ISP, proxies), so it is only
+   * logged for every role. A different browser or operating system for an
+   * admin or super admin looks like a copied token, so that session ends.
+   * Browser version updates don't count as a change.
+   */
   private async enforceSessionBinding(
     user: User,
     session: { id: string; userId: string; device: string | null; ip: string | null },
@@ -525,7 +532,7 @@ export class AuthService {
     const deviceChanged =
       Boolean(session.device) &&
       Boolean(metadata.device) &&
-      session.device !== metadata.device;
+      browserFamily(session.device) !== browserFamily(metadata.device);
     const ipChanged =
       Boolean(session.ip) && Boolean(metadata.ip) && session.ip !== metadata.ip;
 
@@ -535,8 +542,7 @@ export class AuthService {
       user.globalRole === GlobalRole.ADMIN ||
       user.globalRole === GlobalRole.SUPER_ADMIN;
 
-    if (isPrivileged) {
-      // Revoke the compromised session immediately
+    if (isPrivileged && deviceChanged) {
       await this.users.revokeSession(session.id);
       this.logger.warn({
         event: 'auth.session.binding_enforced',
@@ -546,12 +552,12 @@ export class AuthService {
         ipChanged,
         globalRole: user.globalRole,
       });
-      throw new UnauthorizedException(
-        'Session binding mismatch — access revoked. Please log in again.',
-      );
+      throw new UnauthorizedException({
+        message: 'For your security, please sign in again.',
+        code: 'session_security',
+      });
     }
 
-    // Non-privileged users: log only (mobile IP changes are expected)
     this.logger.warn({
       event: 'auth.session.binding_mismatch',
       userId: session.userId,
@@ -560,4 +566,22 @@ export class AuthService {
       ipChanged,
     });
   }
+}
+
+/** "Chrome|Windows" from a browser string, ignoring version numbers. */
+export function browserFamily(userAgent: string | null | undefined): string {
+  if (!userAgent) return '';
+  const browser = /Edg\//.test(userAgent) ? 'Edge'
+    : /OPR\/|Opera/.test(userAgent) ? 'Opera'
+    : /Firefox\//.test(userAgent) ? 'Firefox'
+    : /Chrome\/|CriOS\//.test(userAgent) ? 'Chrome'
+    : /Safari\//.test(userAgent) ? 'Safari'
+    : userAgent.replace(/[\d.]+/g, '').trim();
+  const os = /iPhone|iPad/.test(userAgent) ? 'iOS'
+    : /Android/.test(userAgent) ? 'Android'
+    : /Windows/.test(userAgent) ? 'Windows'
+    : /Mac OS X|Macintosh/.test(userAgent) ? 'Mac'
+    : /Linux/.test(userAgent) ? 'Linux'
+    : '';
+  return `${browser}|${os}`;
 }

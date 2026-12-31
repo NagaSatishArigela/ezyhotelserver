@@ -291,6 +291,50 @@ describe(AuthService.name, () => {
     );
   });
 
+  describe('admin session binding at renewal', () => {
+    const chromeWin = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const chromeWinNewer = chromeWin.replace('131.0.0.0', '132.0.6834.83');
+    const firefoxLinux = 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0';
+    const admin = { ...activeUser, globalRole: GlobalRole.SUPER_ADMIN };
+    const session = { ...activeSession, device: chromeWin, ip: '49.37.10.1' };
+
+    beforeEach(() => {
+      tokens.verifyRefreshToken.mockResolvedValue({ id: admin.id, sessionId: session.id });
+      users.findById.mockResolvedValue(admin);
+      users.findSessionById.mockResolvedValue(session);
+      tokens.compareRefreshToken.mockResolvedValue(true);
+    });
+
+    it('keeps a super admin signed in when only the IP address changes', async () => {
+      await expect(
+        service.refreshToken({ refreshToken: 'valid-refresh-token' }, { device: chromeWin, ip: '106.200.4.9' }),
+      ).resolves.toMatchObject({ accessToken: 'access-token' });
+      expect(users.revokeSession).not.toHaveBeenCalled();
+    });
+
+    it('treats a browser update as the same browser', async () => {
+      await expect(
+        service.refreshToken({ refreshToken: 'valid-refresh-token' }, { device: chromeWinNewer, ip: '49.37.10.1' }),
+      ).resolves.toMatchObject({ accessToken: 'access-token' });
+      expect(users.revokeSession).not.toHaveBeenCalled();
+    });
+
+    it('ends the session when the token shows up in another browser', async () => {
+      await expect(
+        service.refreshToken({ refreshToken: 'valid-refresh-token' }, { device: firefoxLinux, ip: '49.37.10.1' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(users.revokeSession).toHaveBeenCalledWith(session.id);
+    });
+
+    it('only logs a browser change for hotel users', async () => {
+      users.findById.mockResolvedValue(activeUser);
+      await expect(
+        service.refreshToken({ refreshToken: 'valid-refresh-token' }, { device: firefoxLinux, ip: '1.2.3.4' }),
+      ).resolves.toMatchObject({ accessToken: 'access-token' });
+      expect(users.revokeSession).not.toHaveBeenCalled();
+    });
+  });
+
   it('extends session expiry when rotating refresh tokens', async () => {
     tokens.verifyRefreshToken.mockResolvedValue({
       id: activeUser.id,
