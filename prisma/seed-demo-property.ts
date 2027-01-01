@@ -41,7 +41,7 @@ async function main() {
         name: DEMO_PROPERTY_NAME,
         ownerId: owner.id,
         status: PropertyStatus.approved,
-        submissionRef: 'PPH-2026-DEMO1',
+        submissionRef: 'EZY-2026-DEMO1',
         submittedAt: new Date(),
         propertyType: PropertyType.hotel,
         bookingPolicy: BookingPolicy.both,

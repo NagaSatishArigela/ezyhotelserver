@@ -400,7 +400,7 @@ export class PropertiesRepository {
   }
 
   /**
-   * `EZY-YYYY-NNNNN` (older properties keep their `PPH-` refs). Sequential within the current
+   * `EZY-YYYY-NNNNN` (older `PPH-` refs were renamed to `EZY-` on Jan 1, 2027). Sequential within the current
    * year based on existing submission count - acceptable for M1 volumes
    * (collisions, if any, surface as a 500 via the `submissionRef` unique
    * constraint and can be retried by the caller).

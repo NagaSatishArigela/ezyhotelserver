@@ -959,7 +959,7 @@ enum DisputeResolutionType {
 // relation/FK, per the modular-monolith isolation rule.
 model Dispute {
   id         String @id @default(uuid()) @db.Uuid
-  disputeRef String @unique @map("dispute_ref") // 'PPH-D-00001'
+  disputeRef String @unique @map("dispute_ref") // e.g. 'EZY-D-1A2B3C4D'
   bookingId  String @map("booking_id") @db.Uuid
   guestId    String @map("guest_id") @db.Uuid
   propertyId String @map("property_id") @db.Uuid

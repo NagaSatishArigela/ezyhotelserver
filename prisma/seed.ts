@@ -62,7 +62,7 @@ async function main() {
       data: [
         {
           subject: 'Payout for last week not received',
-          description: 'My D+1 settlement for last week has not landed in my HDFC account yet. Booking ref PPH-B-1234.',
+          description: 'My D+1 settlement for last week has not landed in my HDFC account yet. Booking ref EZY-B-1234.',
           priority: 'high',
           category: 'Payouts',
           raisedByUserId: owner.id,
