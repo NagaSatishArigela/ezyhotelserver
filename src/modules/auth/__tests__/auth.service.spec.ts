@@ -11,7 +11,8 @@ jest.mock('bcrypt', () => ({
 
 const now = new Date('2026-04-26T00:00:00.000Z');
 
-const activeUser: User = {
+// `satisfies` keeps the email a string here, as the login tests pass it on.
+const activeUser = {
   id: '0bb3c81a-cb04-42a9-9414-7f362a5bb143',
   phone: '9876543210',
   email: 'guest@ezyhotels.in',
@@ -23,7 +24,7 @@ const activeUser: User = {
   status: UserStatus.active,
   createdAt: now,
   updatedAt: now,
-};
+} satisfies User;
 
 const activeSession: Session = {
   id: '5b0cfbf7-ad2b-4b69-a977-813f2ec1769f',
