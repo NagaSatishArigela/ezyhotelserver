@@ -3,6 +3,8 @@ import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import { BookingsService } from './bookings.service';
 import { PublicAvailabilityQueryDto, PublicQuoteDto } from './dto/public-quote.dto';
+import { PublicCardsDto } from './dto/public-cards.dto';
+import { PublicCardsService } from './public-cards.service';
 
 /**
  * Guest-facing, unauthenticated price quote and availability (M11). Lives in
@@ -15,7 +17,19 @@ import { PublicAvailabilityQueryDto, PublicQuoteDto } from './dto/public-quote.d
 @SkipThrottle({ strict: true, upload: true })
 @Controller('public/properties')
 export class PublicBookingsController {
-  constructor(private readonly bookings: BookingsService) {}
+  constructor(
+    private readonly bookings: BookingsService,
+    private readonly cardsService: PublicCardsService,
+  ) {}
+
+  @ApiOperation({
+    summary: 'Card data for up to 24 hotels: couples and ID policy, rating, price with GST, free now or next free time, day strip',
+  })
+  @HttpCode(HttpStatus.OK)
+  @Post('cards')
+  cards(@Body() dto: PublicCardsDto) {
+    return this.cardsService.cards(dto.propertyIds, dto.checkInAt, dto.hours);
+  }
 
   @ApiOperation({ summary: 'Price a stay of N hours (capped at the full-day price) with GST' })
   @HttpCode(HttpStatus.OK)

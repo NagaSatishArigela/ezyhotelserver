@@ -22,6 +22,7 @@ import { PriceRulesService } from './price-rules/price-rules.service';
 import { PricingController } from './pricing/pricing.controller';
 import { PricingService } from './pricing/pricing.service';
 import { PublicBookingsController } from './public-bookings.controller';
+import { PublicCardsService } from './public-cards.service';
 
 @Module({
   imports: [AuthModule],
@@ -50,6 +51,7 @@ import { PublicBookingsController } from './public-bookings.controller';
     PricingService,
     PriceRulesService,
     FestivalDatesService,
+    PublicCardsService,
   ],
   exports: [BookingsRepository, PricingService],
 })

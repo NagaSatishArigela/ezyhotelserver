@@ -58,6 +58,8 @@ function buildProperty(overrides: Partial<Property> = {}): Property {
     deletionScheduledFor: null,
     deletionTrack: null,
     isActive: true,
+    couplesWelcome: true,
+    localIdAccepted: false,
     ...overrides,
   } as Property;
 }
@@ -145,6 +147,8 @@ describe(PublicPropertiesService.name, () => {
             minStayHours: 3,
             fromPricePaise: 150000,
             fromHours: 3,
+            couplesWelcome: true,
+            localIdAccepted: false,
           }),
         ],
         total: 1,
