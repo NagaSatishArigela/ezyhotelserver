@@ -683,6 +683,10 @@ model Booking {
   guestEmail      String? @map("guest_email")
   specialRequests String? @map("special_requests")
 
+  // Website guest checkout without an account: SHA-256 (hex) of the private
+  // token handed to the guest once, at booking. The token is never stored.
+  guestAccessTokenHash String? @unique @map("guest_access_token_hash")
+
   baseAmountPaise  Int @map("base_amount_paise")
   gstAmountPaise   Int @map("gst_amount_paise")
   platformFeePaise Int @map("platform_fee_paise")

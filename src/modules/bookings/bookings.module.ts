@@ -15,6 +15,8 @@ import { BookingsService } from './bookings.service';
 import { MyBookingsController } from './my-bookings.controller';
 import { OwnerBookingsController } from './owner-bookings.controller';
 import { PaymentsService } from './payments.service';
+import { GuestBookingsController } from './guest-bookings.controller';
+import { GuestBookingsService } from './guest-bookings.service';
 import { FestivalDatesController } from './price-rules/festival-dates.controller';
 import { FestivalDatesService } from './price-rules/festival-dates.service';
 import { PriceRulesController } from './price-rules/price-rules.controller';
@@ -37,6 +39,7 @@ import { PublicCardsService } from './public-cards.service';
     PriceRulesController,
     FestivalDatesController,
     PublicBookingsController,
+    GuestBookingsController,
   ],
   providers: [
     BookingsService,
@@ -52,6 +55,7 @@ import { PublicCardsService } from './public-cards.service';
     PriceRulesService,
     FestivalDatesService,
     PublicCardsService,
+    GuestBookingsService,
   ],
   exports: [BookingsRepository, PricingService],
 })

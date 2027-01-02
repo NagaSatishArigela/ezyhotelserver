@@ -22,6 +22,7 @@ import {
 } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { DOMAIN_EVENTS } from '../../common/events/domain-events';
+import { BookingOwner, ownerUserId, ownsBooking } from './booking-owner';
 import { TypedEventEmitter } from '../../common/events/typed-event-emitter.service';
 import { PrismaService } from '../database/prisma.service';
 import {
@@ -124,9 +125,9 @@ export class PaymentsService {
     private readonly redis: RedisService,
   ) {}
 
-  private async getPayableBooking(bookingId: string, guestId: string): Promise<Booking> {
+  private async getPayableBooking(bookingId: string, owner: BookingOwner): Promise<Booking> {
     const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId == null || booking.guestId !== guestId) {
+    if (!booking || !ownsBooking(booking, owner)) {
       throw new NotFoundException('Booking not found');
     }
     if (booking.status !== BookingStatus.pending_payment) {
@@ -136,8 +137,8 @@ export class PaymentsService {
   }
 
   /** Step 1 — create a gateway order for the booking's total. */
-  async createOrder(bookingId: string, guestId: string) {
-    const booking = await this.getPayableBooking(bookingId, guestId);
+  async createOrder(bookingId: string, owner: BookingOwner) {
+    const booking = await this.getPayableBooking(bookingId, owner);
 
     const order = await this.gateway.createOrder({
       amountPaise: booking.totalAmountPaise,
@@ -170,11 +171,11 @@ export class PaymentsService {
    * valid {paymentId, signature} for an order so the demo/e2e can complete a
    * payment without a real gateway. Rejected outside sandbox.
    */
-  async simulateCheckout(bookingId: string, guestId: string, orderId: string) {
+  async simulateCheckout(bookingId: string, owner: BookingOwner, orderId: string) {
     if (!(this.gateway instanceof SandboxPaymentGateway)) {
       throw new BadRequestException('Checkout simulation is only available in sandbox mode.');
     }
-    const booking = await this.getPayableBooking(bookingId, guestId);
+    const booking = await this.getPayableBooking(bookingId, owner);
     const payment = await this.prisma.payment.findUnique({ where: { gatewayOrderId: orderId } });
     if (!payment || payment.bookingId !== booking.id) {
       throw new NotFoundException('Payment order not found for this booking.');
@@ -183,8 +184,8 @@ export class PaymentsService {
   }
 
   /** Step 3 — verify signature, then atomically capture + confirm + post ledger. */
-  async verifyAndCapture(bookingId: string, guestId: string, dto: VerifyPaymentDto): Promise<Booking> {
-    const booking = await this.getPayableBooking(bookingId, guestId);
+  async verifyAndCapture(bookingId: string, owner: BookingOwner, dto: VerifyPaymentDto): Promise<Booking> {
+    const booking = await this.getPayableBooking(bookingId, owner);
 
     const payment = await this.prisma.payment.findUnique({ where: { gatewayOrderId: dto.orderId } });
     if (!payment || payment.bookingId !== booking.id) {
@@ -284,8 +285,8 @@ export class PaymentsService {
   // ─── Guest extension (M11): quote → gateway order → verify + capture ─────
 
   /** POST /bookings/:id/extend/quote */
-  async quoteExtension(bookingId: string, guestId: string, hours: number): Promise<ExtensionQuoteView> {
-    const { booking, property, roomType } = await this.loadExtendable(bookingId, guestId);
+  async quoteExtension(bookingId: string, owner: BookingOwner, hours: number): Promise<ExtensionQuoteView> {
+    const { booking, property, roomType } = await this.loadExtendable(bookingId, owner);
     const cfg = await this.pricing.configFor(property);
     const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     const available = await this.isExtensionFree(booking, roomType, priced.newBlockedUntil);
@@ -297,8 +298,8 @@ export class PaymentsService {
    * extension that costs nothing (the full-day cap is already reached) is
    * applied at once and needs no payment.
    */
-  async createExtensionOrder(bookingId: string, guestId: string, hours: number) {
-    const { booking, property, roomType } = await this.loadExtendable(bookingId, guestId);
+  async createExtensionOrder(bookingId: string, owner: BookingOwner, hours: number) {
+    const { booking, property, roomType } = await this.loadExtendable(bookingId, owner);
     const cfg = await this.pricing.configFor(property);
     const priced = this.priceExtension(cfg, booking, property, roomType, hours, await alreadyChargedBase(this.prisma, booking));
     const available = await this.isExtensionFree(booking, roomType, priced.newBlockedUntil);
@@ -307,7 +308,7 @@ export class PaymentsService {
     }
 
     if (priced.quote.totalPaise === 0) {
-      const applied = await this.applyGuestExtension(booking, roomType, priced, guestId, null, null);
+      const applied = await this.applyGuestExtension(booking, roomType, priced, owner, null, null);
       return {
         bookingId: booking.id,
         bookingRef: booking.bookingRef,
@@ -356,11 +357,11 @@ export class PaymentsService {
   }
 
   /** Sandbox-only: sign an extension order like the hosted checkout would. */
-  async simulateExtensionCheckout(bookingId: string, guestId: string, orderId: string) {
+  async simulateExtensionCheckout(bookingId: string, owner: BookingOwner, orderId: string) {
     if (!(this.gateway instanceof SandboxPaymentGateway)) {
       throw new BadRequestException('Checkout simulation is only available in sandbox mode.');
     }
-    await this.loadExtendable(bookingId, guestId);
+    await this.loadExtendable(bookingId, owner);
     const payment = await this.prisma.payment.findUnique({ where: { gatewayOrderId: orderId } });
     if (!payment || payment.bookingId !== bookingId) {
       throw new NotFoundException('Payment order not found for this booking.');
@@ -373,8 +374,8 @@ export class PaymentsService {
    * the room for the added hours, then atomically move the check-out, record
    * the BookingExtension, capture the Payment and post the ledger.
    */
-  async verifyExtension(bookingId: string, guestId: string, dto: VerifyExtensionDto): Promise<Booking> {
-    const { booking, property, roomType } = await this.loadExtendable(bookingId, guestId);
+  async verifyExtension(bookingId: string, owner: BookingOwner, dto: VerifyExtensionDto): Promise<Booking> {
+    const { booking, property, roomType } = await this.loadExtendable(bookingId, owner);
 
     const payment = await this.prisma.payment.findUnique({ where: { gatewayOrderId: dto.orderId } });
     if (!payment || payment.bookingId !== booking.id) {
@@ -421,7 +422,7 @@ export class PaymentsService {
 
     let updated: Booking;
     try {
-      updated = await this.applyGuestExtension(booking, roomType, priced, guestId, payment, dto);
+      updated = await this.applyGuestExtension(booking, roomType, priced, owner, payment, dto);
     } catch (err) {
       if (err instanceof SlotUnavailableError) {
         // TODO(gateway refund): same as above.
@@ -446,10 +447,10 @@ export class PaymentsService {
 
   private async loadExtendable(
     bookingId: string,
-    guestId: string,
+    owner: BookingOwner,
   ): Promise<{ booking: Booking; property: Property; roomType: RoomType }> {
     const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId == null || booking.guestId !== guestId) {
+    if (!booking || !ownsBooking(booking, owner)) {
       throw new NotFoundException('Booking not found');
     }
     if (!EXTENDABLE_STATUSES.includes(booking.status)) {
@@ -522,7 +523,7 @@ export class PaymentsService {
     booking: Booking,
     roomType: RoomType,
     priced: PricedExtension,
-    guestId: string,
+    owner: BookingOwner,
     payment: Payment | null,
     capture: VerifyExtensionDto | null,
   ): Promise<Booking> {
@@ -561,7 +562,7 @@ export class PaymentsService {
           gstPaise: q.gstPaise,
           platformFeePaise: q.commissionPaise,
           actor: ExtensionActor.guest,
-          actorUserId: guestId,
+          actorUserId: ownerUserId(owner),
           paymentRef: capture?.paymentId ?? null,
           reason: q.totalPaise === 0 ? 'Within the full-day cap: no charge' : null,
         },
