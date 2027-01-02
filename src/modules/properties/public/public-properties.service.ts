@@ -68,6 +68,10 @@ export interface PublicPropertySummary {
   fromPricePaise: number | null;
   fromHours: number | null;
   nightDesk: boolean;
+  /** Hotel accepts unmarried couples (set by the owner in the portal). */
+  couplesWelcome: boolean;
+  /** Hotel accepts local (same-city) photo IDs. */
+  localIdAccepted: boolean;
 }
 
 export interface PublicRoomTypeView {
@@ -248,6 +252,8 @@ export class PublicPropertiesService {
       startingFulldayRatePaise: fulldayRates.length > 0 ? Math.min(...fulldayRates) : null,
       ...fromPrice(property, roomTypes),
       nightDesk: property.nightDesk,
+      couplesWelcome: property.couplesWelcome,
+      localIdAccepted: property.localIdAccepted,
     };
   }
 

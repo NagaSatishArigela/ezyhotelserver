@@ -73,21 +73,66 @@ interface HotelPlan {
   name: string;
   seed: string;
   owner: { first: string; last: string };
-  address: { line1: string; line2: string; city: string; state: string; pincode: string; lat: number; lng: number };
+  address: { line1: string; line2: string; city: string; state: string; pincode: string; lat: number; lng: number; landmark?: string };
   rooms: { type: string; count: number; hourlyRate: number; fulldayRate: number; maxOccupancy: number }[];
+  /** Owner settings applied once the hotel is live (portal Settings page). */
+  settings?: {
+    minBookingHours?: number;
+    cleaningBufferMinutes?: number;
+    couplesWelcome?: boolean;
+    localIdAccepted?: boolean;
+    nightDesk?: boolean;
+  };
 }
 
 const LIVE_HOTEL: HotelPlan = {
   name: 'EzyHotels Demo Residency',
   seed: 'ezy-residency',
   owner: { first: 'Demo', last: 'Owner' },
-  address: { line1: '12 Beach Road', line2: 'Near RK Beach', city: 'Visakhapatnam', state: 'Andhra Pradesh', pincode: '530017', lat: 17.7231, lng: 83.3013 },
+  address: { line1: '12 Beach Road', line2: 'Near RK Beach', city: 'Visakhapatnam', state: 'Andhra Pradesh', pincode: '530017', lat: 17.7231, lng: 83.3013, landmark: 'RK Beach' },
   rooms: [
     { type: 'ac', count: 12, hourlyRate: 400, fulldayRate: 2400, maxOccupancy: 2 },
     { type: 'nonac', count: 10, hourlyRate: 250, fulldayRate: 1500, maxOccupancy: 2 },
     { type: 'suite', count: 4, hourlyRate: 900, fulldayRate: 5400, maxOccupancy: 3 },
   ],
 };
+
+/**
+ * More live demo hotels, so the guest website's results page shows a real
+ * mix: different minimum stays, cleaning times, couples and ID policies.
+ */
+const LISTED_HOTELS: HotelPlan[] = [
+  {
+    name: 'Demo Siripuram Stay',
+    seed: 'ezy-siripuram',
+    owner: { first: 'Demo', last: 'Owner' },
+    address: { line1: '8 Waltair Main Road', line2: 'Near Siripuram Junction', city: 'Visakhapatnam', state: 'Andhra Pradesh', pincode: '530003', lat: 17.7205, lng: 83.3158, landmark: 'Siripuram' },
+    rooms: [
+      { type: 'ac', count: 6, hourlyRate: 300, fulldayRate: 1800, maxOccupancy: 2 },
+      { type: 'nonac', count: 4, hourlyRate: 200, fulldayRate: 1200, maxOccupancy: 2 },
+    ],
+    settings: { minBookingHours: 1, cleaningBufferMinutes: 15, couplesWelcome: true, localIdAccepted: true },
+  },
+  {
+    name: 'Demo Station Rooms',
+    seed: 'ezy-station',
+    owner: { first: 'Demo', last: 'Owner' },
+    address: { line1: '21 Station Road', line2: 'Opposite Railway Station', city: 'Visakhapatnam', state: 'Andhra Pradesh', pincode: '530004', lat: 17.7216, lng: 83.2906, landmark: 'Railway station' },
+    rooms: [{ type: 'ac', count: 2, hourlyRate: 250, fulldayRate: 1500, maxOccupancy: 2 }],
+    settings: { minBookingHours: 3, cleaningBufferMinutes: 30, couplesWelcome: false, nightDesk: true },
+  },
+  {
+    name: 'Demo MVP Colony Suites',
+    seed: 'ezy-mvp',
+    owner: { first: 'Demo', last: 'Owner' },
+    address: { line1: '5 Sector 4', line2: 'MVP Colony', city: 'Visakhapatnam', state: 'Andhra Pradesh', pincode: '530017', lat: 17.7417, lng: 83.3361, landmark: 'MVP Colony' },
+    rooms: [
+      { type: 'suite', count: 3, hourlyRate: 600, fulldayRate: 3600, maxOccupancy: 3 },
+      { type: 'ac', count: 5, hourlyRate: 350, fulldayRate: 2100, maxOccupancy: 2 },
+    ],
+    settings: { minBookingHours: 2, cleaningBufferMinutes: 45, couplesWelcome: true },
+  },
+];
 
 const REVIEW_HOTEL: HotelPlan = {
   name: 'Demo Residency Annex',
@@ -131,6 +176,7 @@ async function apply(call: DemoCall, plan: HotelPlan, token: string): Promise<{ 
   const a = plan.address;
   await call('PATCH', `/properties/${id}/step/2`, {
     latitude: a.lat, longitude: a.lng, addressLine1: a.line1, addressLine2: a.line2, pincode: a.pincode, city: a.city, state: a.state,
+    ...(a.landmark ? { landmark: a.landmark } : {}),
   }, token);
   await call('PATCH', `/properties/${id}/step/3`, {
     rooms: plan.rooms, minBookingHours: 2, defaultCheckinTime: '12:00', defaultCheckoutTime: '11:00',
@@ -214,6 +260,18 @@ export async function buildDemoHotels(ctx: DemoContext): Promise<{ live: string;
       } catch (e) {
         ctx.log(`A demo booking was skipped: ${e instanceof Error ? e.message : String(e)}`);
       }
+    }
+  }
+
+  // More live hotels for the guest website's results page. Settings are the
+  // owner's own (the portal's Settings page), so they show on the website.
+  for (const plan of LISTED_HOTELS) {
+    try {
+      const listed = await apply(call, plan, owner);
+      if (listed.status === 'pending_review') await call('POST', `/admin/properties/${listed.id}/approve`, {}, admin);
+      if (plan.settings) await call('PATCH', `/properties/${listed.id}/settings`, plan.settings, owner);
+    } catch (e) {
+      ctx.log(`Demo hotel ${plan.name} was skipped: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
