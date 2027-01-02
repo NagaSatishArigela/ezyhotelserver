@@ -57,6 +57,10 @@ type FirebaseLoginResponse =
       verificationType: VerificationType;
     };
 
+/** Sent when a staff account tries to sign in with a phone code. */
+export const STAFF_PHONE_SIGN_IN_REFUSED =
+  'This number belongs to an EzyHotels staff account. Sign in with your email and password.';
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -160,6 +164,7 @@ export class AuthService {
     if (user.status !== UserStatus.active) {
       throw new ForbiddenException('User account is not active');
     }
+    this.refusePhoneSignInForStaff(user, 'otp_login');
 
     const tokens = await this.issueAndStoreTokens(user, metadata);
     // The number is proven now: website bookings made with it join this account.
@@ -377,6 +382,7 @@ export class AuthService {
     if (user.status !== UserStatus.active) {
       throw new ForbiddenException('User account is not active');
     }
+    this.refusePhoneSignInForStaff(user, 'firebase_login');
 
     const tokens = await this.issueAndStoreTokens(user, metadata);
     this.logger.log({
@@ -386,6 +392,17 @@ export class AuthService {
       globalRole: user.globalRole,
     });
     return { user: this.toPublicUser(user), tokens, status: 'OK' };
+  }
+
+  /**
+   * EzyHotels staff (super admin, admin, support) sign in with email and
+   * password only. A phone code alone would hand the admin console to anyone
+   * holding that SIM, so phone sign-in stops here for every staff role.
+   */
+  private refusePhoneSignInForStaff(user: User, event: string): void {
+    if (user.globalRole === GlobalRole.USER) return;
+    this.logger.warn({ event, status: 'staff_phone_refused', userId: user.id, globalRole: user.globalRole });
+    throw new ForbiddenException(STAFF_PHONE_SIGN_IN_REFUSED);
   }
 
   async refreshToken(
