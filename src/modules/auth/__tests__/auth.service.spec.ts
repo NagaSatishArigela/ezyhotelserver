@@ -194,6 +194,8 @@ describe(AuthService.name, () => {
       needsRegistration: false,
       tokens: { accessToken: 'access-token', refreshToken: 'refresh-token' },
     });
+    // The proven number links the guest's website bookings to the account.
+    expect(events.emit).toHaveBeenCalledWith('auth.guest_phone_verified', { userId: activeUser.id, phone: '9876543210' });
     expect(users.createSession).toHaveBeenCalledWith(
       expect.objectContaining({
         refreshTokenHash: 'hashed-refresh-token',
@@ -214,6 +216,8 @@ describe(AuthService.name, () => {
       verificationToken: 'token-123',
       verificationType: VerificationType.OTP,
     });
+    // Nothing links until the number belongs to an account.
+    expect(events.emit).not.toHaveBeenCalledWith('auth.guest_phone_verified', expect.anything());
   });
 
   it('returns registration required for new Firebase phone auth', async () => {
@@ -564,6 +568,7 @@ describe(AuthService.name, () => {
       expect(result.user.email).toBeNull();
       expect(result.tokens.accessToken).toBe('access-token');
       expect(events.emit).toHaveBeenCalledWith('user.registered', { userId: phoneOnlyGuest.id, phone: '9876543210', email: null });
+      expect(events.emit).toHaveBeenCalledWith('auth.guest_phone_verified', { userId: phoneOnlyGuest.id, phone: '9876543210' });
     });
 
     it('leaves the name out when the guest skips it', async () => {

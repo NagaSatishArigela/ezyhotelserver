@@ -3,6 +3,8 @@ import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { SandboxPaymentsGuard } from '../../common/guards/sandbox-payments.guard';
 import { CreateGuestBookingDto } from './dto/create-guest-booking.dto';
+import { CancelBookingDto } from './dto/cancel-booking.dto';
+import { ExtendHoursDto, VerifyExtensionDto } from './dto/extend-booking.dto';
 import { VerifyPaymentDto } from './dto/verify-payment.dto';
 import { GuestBookingCreated, GuestBookingsService, GuestCheckoutView } from './guest-bookings.service';
 
@@ -80,5 +82,66 @@ export class GuestBookingsController {
     @Headers(TOKEN_HEADER) token?: string,
   ): Promise<GuestCheckoutView> {
     return this.guest.verifyPayment(await this.guest.owner(id, token), dto);
+  }
+
+  @ApiOperation({ summary: "Cancel a guest's confirmed booking (the usual refund rule)" })
+  @ApiHeader(tokenHeaderDoc)
+  @Throttle({ strict: { limit: 10, ttl: 60_000 } })
+  @Post(':id/cancel')
+  async cancel(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CancelBookingDto,
+    @Headers(TOKEN_HEADER) token?: string,
+  ): Promise<GuestCheckoutView> {
+    return this.guest.cancel(await this.guest.owner(id, token), dto);
+  }
+
+  @ApiOperation({ summary: "Price extra hours for a guest's booking (capped) and check the room is free" })
+  @ApiHeader(tokenHeaderDoc)
+  @Throttle({ strict: { limit: 30, ttl: 60_000 } })
+  @Post(':id/extend/quote')
+  async extendQuote(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ExtendHoursDto,
+    @Headers(TOKEN_HEADER) token?: string,
+  ) {
+    return this.guest.quoteExtension(await this.guest.owner(id, token), dto.hours);
+  }
+
+  @ApiOperation({ summary: 'Create a gateway order for extra hours (free extensions apply at once)' })
+  @ApiHeader(tokenHeaderDoc)
+  @Throttle({ strict: { limit: 10, ttl: 60_000 } })
+  @Post(':id/extend/order')
+  async extendOrder(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ExtendHoursDto,
+    @Headers(TOKEN_HEADER) token?: string,
+  ) {
+    return this.guest.createExtensionOrder(await this.guest.owner(id, token), dto.hours);
+  }
+
+  @ApiOperation({ summary: 'Sandbox only: simulate the checkout widget signing an extension payment' })
+  @ApiHeader(tokenHeaderDoc)
+  @UseGuards(SandboxPaymentsGuard) // 404 unless sandbox payments are allowed
+  @Throttle({ strict: { limit: 10, ttl: 60_000 } })
+  @Post(':id/extend/simulate')
+  async extendSimulate(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body('orderId') orderId: string,
+    @Headers(TOKEN_HEADER) token?: string,
+  ) {
+    return this.guest.simulateExtension(await this.guest.owner(id, token), orderId);
+  }
+
+  @ApiOperation({ summary: 'Verify the extension payment and apply the extra hours' })
+  @ApiHeader(tokenHeaderDoc)
+  @Throttle({ strict: { limit: 10, ttl: 60_000 } })
+  @Post(':id/extend/verify')
+  async extendVerify(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: VerifyExtensionDto,
+    @Headers(TOKEN_HEADER) token?: string,
+  ): Promise<GuestCheckoutView> {
+    return this.guest.verifyExtension(await this.guest.owner(id, token), dto);
   }
 }

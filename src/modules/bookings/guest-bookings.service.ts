@@ -7,6 +7,8 @@ import { GuestTokenOwner } from './booking-owner';
 import { GuestBookingView, ownGuestView } from './booking-views';
 import { BookingsService } from './bookings.service';
 import { CreateGuestBookingDto } from './dto/create-guest-booking.dto';
+import { CancelBookingDto } from './dto/cancel-booking.dto';
+import { VerifyExtensionDto } from './dto/extend-booking.dto';
 import { VerifyPaymentDto } from './dto/verify-payment.dto';
 import { PaymentsService } from './payments.service';
 
@@ -91,6 +93,27 @@ export class GuestBookingsService {
 
   async verifyPayment(owner: GuestTokenOwner, dto: VerifyPaymentDto): Promise<GuestCheckoutView> {
     return this.view(await this.payments.verifyAndCapture(owner.bookingId, owner, dto));
+  }
+
+  async cancel(owner: GuestTokenOwner, dto: CancelBookingDto): Promise<GuestCheckoutView> {
+    return this.view(await this.bookings.cancel(owner.bookingId, owner, dto));
+  }
+
+  quoteExtension(owner: GuestTokenOwner, hours: number) {
+    return this.payments.quoteExtension(owner.bookingId, owner, hours);
+  }
+
+  async createExtensionOrder(owner: GuestTokenOwner, hours: number) {
+    const r = await this.payments.createExtensionOrder(owner.bookingId, owner, hours);
+    return 'booking' in r && r.booking ? { ...r, booking: await this.view(r.booking) } : r;
+  }
+
+  simulateExtension(owner: GuestTokenOwner, orderId: string) {
+    return this.payments.simulateExtensionCheckout(owner.bookingId, owner, orderId);
+  }
+
+  async verifyExtension(owner: GuestTokenOwner, dto: VerifyExtensionDto): Promise<GuestCheckoutView> {
+    return this.view(await this.payments.verifyExtension(owner.bookingId, owner, dto));
   }
 
   private async createFresh(dto: CreateGuestBookingDto): Promise<GuestBookingCreated> {

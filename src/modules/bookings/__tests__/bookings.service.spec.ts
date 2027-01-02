@@ -814,6 +814,19 @@ describe(BookingsService.name, () => {
       );
     });
 
+    it('the guest token cancels its own paid booking, under the usual refund rule', async () => {
+      const booking = buildBooking({ guestId: null, guestAccessTokenHash: 'h'.repeat(64), status: BookingStatus.confirmed });
+      repo.findById.mockResolvedValue(booking);
+      repo.updateIfStatus.mockResolvedValue(buildBooking({ ...booking, status: BookingStatus.cancelled, refundAmountPaise: 0 }));
+      await service.cancel('booking-1', { kind: 'guest_token', bookingId: 'booking-1' }, {});
+      expect(repo.updateIfStatus).toHaveBeenCalledWith(
+        'booking-1',
+        [BookingStatus.confirmed],
+        expect.objectContaining({ status: BookingStatus.cancelled, cancelledBy: 'guest' }),
+        expect.any(Function),
+      );
+    });
+
     it('the hold ends 10 minutes after booking under 24 h, 30 minutes for longer stays, and not once paid', async () => {
       const created = new Date('2026-06-11T12:00:00.000Z');
       await expect(service.holdUntil(buildBooking({ status: BookingStatus.pending_payment, durationHours: 3, createdAt: created }))).resolves.toEqual(

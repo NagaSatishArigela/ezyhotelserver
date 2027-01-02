@@ -16,6 +16,8 @@
 export const DOMAIN_EVENTS = {
   // --- Auth domain ---
   USER_REGISTERED: 'user.registered',
+  /** A guest proved a mobile number by code (login or sign-up). */
+  GUEST_PHONE_VERIFIED: 'auth.guest_phone_verified',
 
   // --- Properties / Onboarding domain ---
   HOTEL_ONBOARDING_SUBMITTED: 'hotel.onboarding.submitted',
@@ -66,6 +68,12 @@ export interface UserRegisteredPayload {
   phone: string;
   /** Null when a guest signed up with a mobile number only. */
   email: string | null;
+}
+
+export interface GuestPhoneVerifiedPayload {
+  userId: string;
+  /** 10 digits, as confirmed by the code. */
+  phone: string;
 }
 
 export interface HotelOnboardingSubmittedPayload {
@@ -280,6 +288,7 @@ export interface NotificationRequestedPayload {
  */
 export interface DomainEventPayloads {
   [DOMAIN_EVENTS.USER_REGISTERED]: UserRegisteredPayload;
+  [DOMAIN_EVENTS.GUEST_PHONE_VERIFIED]: GuestPhoneVerifiedPayload;
   [DOMAIN_EVENTS.HOTEL_ONBOARDING_SUBMITTED]: HotelOnboardingSubmittedPayload;
   [DOMAIN_EVENTS.HOTEL_VERIFIED]: HotelVerifiedPayload;
   [DOMAIN_EVENTS.HOTEL_REJECTED]: HotelRejectedPayload;
