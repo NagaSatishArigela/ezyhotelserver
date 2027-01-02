@@ -95,6 +95,10 @@ export class GuestBookingsService {
     return this.view(await this.payments.verifyAndCapture(owner.bookingId, owner, dto));
   }
 
+  cancelPreview(owner: GuestTokenOwner) {
+    return this.bookings.cancelPreview(owner.bookingId, owner);
+  }
+
   async cancel(owner: GuestTokenOwner, dto: CancelBookingDto): Promise<GuestCheckoutView> {
     return this.view(await this.bookings.cancel(owner.bookingId, owner, dto));
   }

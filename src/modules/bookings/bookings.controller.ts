@@ -86,6 +86,12 @@ export class BookingsController {
     return guestBookingView(await this.bookings.checkOut(id, user), { includeQr: false });
   }
 
+  @ApiOperation({ summary: 'What cancelling my booking now would refund, by the same rule as cancel' })
+  @Get(':id/cancel-preview')
+  cancelPreview(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload) {
+    return this.bookings.cancelPreview(id, user.id);
+  }
+
   @ApiOperation({ summary: 'Cancel a confirmed booking' })
   @Post(':id/cancel')
   async cancel(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtPayload, @Body() dto: CancelBookingDto) {

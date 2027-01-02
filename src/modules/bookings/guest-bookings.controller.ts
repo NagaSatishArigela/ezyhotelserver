@@ -84,6 +84,14 @@ export class GuestBookingsController {
     return this.guest.verifyPayment(await this.guest.owner(id, token), dto);
   }
 
+  @ApiOperation({ summary: 'What cancelling now would refund, by the same rule as cancel' })
+  @ApiHeader(tokenHeaderDoc)
+  @Throttle({ strict: { limit: 30, ttl: 60_000 } })
+  @Get(':id/cancel-preview')
+  async cancelPreview(@Param('id', ParseUUIDPipe) id: string, @Headers(TOKEN_HEADER) token?: string) {
+    return this.guest.cancelPreview(await this.guest.owner(id, token));
+  }
+
   @ApiOperation({ summary: "Cancel a guest's confirmed booking (the usual refund rule)" })
   @ApiHeader(tokenHeaderDoc)
   @Throttle({ strict: { limit: 10, ttl: 60_000 } })

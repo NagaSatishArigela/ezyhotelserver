@@ -827,6 +827,32 @@ describe(BookingsService.name, () => {
       );
     });
 
+    it('previews the refund by the same rule as cancel, and nothing for a booking that is not confirmed', async () => {
+      // Check-in 3 h away (now is pinned): a short stay refunds in full.
+      const booking = buildBooking({
+        guestId: null,
+        guestAccessTokenHash: 'h'.repeat(64),
+        status: BookingStatus.confirmed,
+        durationHours: 3,
+        checkInAt: new Date(now.getTime() + 3 * 3_600_000),
+        totalAmountPaise: 89900,
+      });
+      repo.findById.mockResolvedValue(booking);
+      const owner = { kind: 'guest_token' as const, bookingId: 'booking-1' };
+      await expect(service.cancelPreview('booking-1', owner)).resolves.toEqual({
+        canCancel: true,
+        refundAmountPaise: calculateBookingRefund(booking),
+        totalAmountPaise: 89900,
+      });
+      expect(calculateBookingRefund(booking)).toBe(89900);
+
+      repo.findById.mockResolvedValue({ ...booking, status: BookingStatus.checked_in });
+      await expect(service.cancelPreview('booking-1', owner)).resolves.toMatchObject({ canCancel: false, refundAmountPaise: 0 });
+
+      repo.findById.mockResolvedValue({ ...booking, guestAccessTokenHash: null, guestId: 'guest-1' });
+      await expect(service.cancelPreview('booking-1', owner)).rejects.toThrow(NotFoundException);
+    });
+
     it('the hold ends 10 minutes after booking under 24 h, 30 minutes for longer stays, and not once paid', async () => {
       const created = new Date('2026-06-11T12:00:00.000Z');
       await expect(service.holdUntil(buildBooking({ status: BookingStatus.pending_payment, durationHours: 3, createdAt: created }))).resolves.toEqual(
