@@ -36,6 +36,7 @@ import {
   BookingConflictError,
   BookingsRepository,
   RoomTypeNotOnSaleError,
+  SHORT_HOLD_HOURS,
   SHORT_NO_SHOW_HOURS,
   SlotUnavailableError,
   TransactionBusyError,
@@ -45,6 +46,14 @@ import { peakConcurrent, sellableRooms } from './capacity';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInDto } from './dto/check-in.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import {
+  BookingOwner,
+  GuestTokenOwner,
+  guestAccessTokenMatches,
+  hashGuestAccessToken,
+  newGuestAccessToken,
+  ownsBooking,
+} from './booking-owner';
 import { ownGuestView } from './booking-views';
 import { HOURS_PER_DAY, PricingError, Quote } from './pricing/pricing';
 import { bookingTaxColumns } from '../finance/booking-tax-columns';
@@ -285,7 +294,53 @@ export class BookingsService {
 
   // ─── App booking ──────────────────────────────────────────────────────────
 
-  async createBooking(guestId: string, dto: CreateBookingDto): Promise<Booking> {
+  /**
+   * Website guest checkout with no account: the booking has no guestId and
+   * keeps only the hash of a new private token, which is returned once.
+   * Whoever holds the token can open, pay for (and later manage) this one
+   * booking; it cannot be guessed from the booking id or reference.
+   */
+  async createGuestBooking(dto: CreateBookingDto): Promise<{ booking: Booking; accessToken: string }> {
+    const accessToken = newGuestAccessToken();
+    const booking = await this.createBooking(null, dto, { guestAccessTokenHash: hashGuestAccessToken(accessToken) });
+    return { booking, accessToken };
+  }
+
+  /**
+   * Checks a website guest's booking token. Wrong id, wrong token, a booking
+   * made another way and a missing token all read the same: 404.
+   */
+  async guestTokenOwner(bookingId: string, token: string | undefined): Promise<GuestTokenOwner> {
+    const booking = token ? await this.repo.findById(bookingId) : null;
+    if (!booking || !guestAccessTokenMatches(token ?? '', booking.guestAccessTokenHash)) {
+      throw new NotFoundException('Booking not found');
+    }
+    return { kind: 'guest_token', bookingId: booking.id };
+  }
+
+  /** The booking a checked token opens. */
+  async getGuestTokenBooking(owner: GuestTokenOwner): Promise<Booking> {
+    const booking = await this.repo.findById(owner.bookingId);
+    if (!booking || !ownsBooking(booking, owner)) throw new NotFoundException('Booking not found');
+    return booking;
+  }
+
+  /**
+   * When an unpaid booking stops holding the room (the same rule as
+   * runPaymentTimeouts). Null once it is no longer awaiting payment.
+   */
+  async holdUntil(booking: Booking): Promise<Date | null> {
+    if (booking.status !== BookingStatus.pending_payment) return null;
+    const minutes =
+      booking.durationHours < SHORT_HOLD_HOURS ? (await this.pricing.getConfig()).shortStayHoldMinutes : PAYMENT_TIMEOUT_MINUTES;
+    return new Date(booking.createdAt.getTime() + minutes * MINUTE_MS);
+  }
+
+  async createBooking(
+    guestId: string | null,
+    dto: CreateBookingDto,
+    guestAccess: { guestAccessTokenHash: string } | null = null,
+  ): Promise<Booking> {
     const property = await this.repo.findProperty(dto.propertyId);
     if (!property || property.status !== PropertyStatus.approved || !property.isActive) {
       throw new NotFoundException('Property not found');
@@ -363,6 +418,7 @@ export class BookingsService {
           roomTypeId: roomType.id,
           ownerId: property.ownerId,
           guestId,
+          guestAccessTokenHash: guestAccess?.guestAccessTokenHash ?? null,
           bookingType: q.label === 'fullday' ? BookingType.fullday : BookingType.hourly,
           checkInAt,
           checkOutAt,
@@ -590,8 +646,8 @@ export class BookingsService {
     return updated;
   }
 
-  async cancel(bookingId: string, guestId: string, dto: CancelBookingDto): Promise<Booking> {
-    const booking = await this.getOwnedByGuest(bookingId, guestId);
+  async cancel(bookingId: string, owner: BookingOwner, dto: CancelBookingDto): Promise<Booking> {
+    const booking = await this.getOwnedByGuest(bookingId, owner);
     if (booking.status !== BookingStatus.confirmed) {
       throw new ConflictException('This booking can no longer be cancelled.');
     }
@@ -821,9 +877,9 @@ export class BookingsService {
     return booking;
   }
 
-  private async getOwnedByGuest(bookingId: string, guestId: string): Promise<Booking> {
+  private async getOwnedByGuest(bookingId: string, owner: BookingOwner): Promise<Booking> {
     const booking = await this.repo.findById(bookingId);
-    if (!booking || booking.guestId == null || booking.guestId !== guestId) {
+    if (!booking || !ownsBooking(booking, owner)) {
       throw new NotFoundException('Booking not found');
     }
     return booking;

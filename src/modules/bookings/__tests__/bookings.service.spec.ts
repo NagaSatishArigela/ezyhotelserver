@@ -19,6 +19,7 @@ import {
   SlotUnavailableError,
   TransactionBusyError,
 } from '../bookings.repository';
+import { hashGuestAccessToken } from '../booking-owner';
 import { BookingsService, calculateBookingRefund, lengthBucket } from '../bookings.service';
 import { PricingService } from '../pricing/pricing.service';
 
@@ -742,6 +743,86 @@ describe(BookingsService.name, () => {
       repo.updateIfStatus.mockResolvedValue(null);
 
       await expect(service.checkOut('booking-1', OWNER_DESK)).rejects.toThrow(ConflictException);
+    });
+  });
+
+  describe('guest checkout with no account', () => {
+    const guestDto = {
+      propertyId: 'prop-1',
+      roomTypeId: 'room-1',
+      checkInAt: '2026-06-15T10:00:00.000Z',
+      durationHours: 3,
+      guestCount: 2,
+      guestName: 'Asha Rao',
+      guestPhone: '9848012345',
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers().setSystemTime(now);
+      repo.findProperty.mockResolvedValue(buildProperty());
+      repo.findRoomType.mockResolvedValue(buildRoomType());
+      repo.generateBookingRef.mockResolvedValue('EZY-B-00001');
+    });
+
+    afterEach(() => jest.useRealTimers());
+
+    it('books with no guestId and keeps only the hash of a new private token', async () => {
+      repo.createWithOverlapCheck.mockImplementation(async (data: Partial<Booking>) => buildBooking({ ...data, id: 'booking-9' }));
+
+      const { booking, accessToken } = await service.createGuestBooking(guestDto);
+
+      expect(accessToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      const data = repo.createWithOverlapCheck.mock.calls[0][0];
+      expect(data.guestId).toBeNull();
+      expect(data.guestAccessTokenHash).toBe(hashGuestAccessToken(accessToken));
+      expect(data.guestAccessTokenHash).not.toContain(accessToken);
+      expect(data).toMatchObject({ guestName: 'Asha Rao', guestPhone: '9848012345' });
+      expect(booking.id).toBe('booking-9');
+    });
+
+    it('opens the booking only with its own token', async () => {
+      const token = 'a'.repeat(43);
+      repo.findById.mockResolvedValue(buildBooking({ guestId: null, guestAccessTokenHash: hashGuestAccessToken(token) }));
+
+      await expect(service.guestTokenOwner('booking-1', token)).resolves.toEqual({ kind: 'guest_token', bookingId: 'booking-1' });
+      await expect(service.guestTokenOwner('booking-1', 'b'.repeat(43))).rejects.toThrow(NotFoundException);
+      await expect(service.guestTokenOwner('booking-1', undefined)).rejects.toThrow(NotFoundException);
+      await expect(service.guestTokenOwner('booking-1', '')).rejects.toThrow(NotFoundException);
+    });
+
+    it("never opens another guest's booking with one guest's token", async () => {
+      const mine = 'm'.repeat(43);
+      // Booking 2 belongs to someone else (their own token hash).
+      repo.findById.mockResolvedValue(
+        buildBooking({ id: 'booking-2', guestId: null, guestAccessTokenHash: hashGuestAccessToken('t'.repeat(43)) }),
+      );
+      await expect(service.guestTokenOwner('booking-2', mine)).rejects.toThrow(NotFoundException);
+    });
+
+    it('a token opens nothing on a booking made another way (account or walk-in)', async () => {
+      repo.findById.mockResolvedValue(buildBooking({ guestId: 'guest-1', guestAccessTokenHash: null }));
+      await expect(service.guestTokenOwner('booking-1', 'x'.repeat(43))).rejects.toThrow(NotFoundException);
+
+      repo.findById.mockResolvedValue(buildBooking({ guestId: null, source: 'walk_in', guestAccessTokenHash: null }));
+      await expect(service.guestTokenOwner('booking-1', 'x'.repeat(43))).rejects.toThrow(NotFoundException);
+    });
+
+    it('a guest token cannot cancel a booking it does not belong to', async () => {
+      repo.findById.mockResolvedValue(buildBooking({ id: 'booking-1', guestId: 'guest-1', status: BookingStatus.confirmed }));
+      await expect(service.cancel('booking-1', { kind: 'guest_token', bookingId: 'booking-1' }, {})).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+
+    it('the hold ends 10 minutes after booking under 24 h, 30 minutes for longer stays, and not once paid', async () => {
+      const created = new Date('2026-06-11T12:00:00.000Z');
+      await expect(service.holdUntil(buildBooking({ status: BookingStatus.pending_payment, durationHours: 3, createdAt: created }))).resolves.toEqual(
+        new Date('2026-06-11T12:10:00.000Z'),
+      );
+      await expect(service.holdUntil(buildBooking({ status: BookingStatus.pending_payment, durationHours: 24, createdAt: created }))).resolves.toEqual(
+        new Date('2026-06-11T12:30:00.000Z'),
+      );
+      await expect(service.holdUntil(buildBooking({ status: BookingStatus.confirmed }))).resolves.toBeNull();
     });
   });
 
