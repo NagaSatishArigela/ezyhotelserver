@@ -1,6 +1,6 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsEmail, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 const lower = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toLowerCase() : value);
@@ -38,11 +38,12 @@ export class ChangeEmailDto {
   @MaxLength(254)
   email: string;
 
-  @ApiProperty({ description: 'Current password, to confirm it is you' })
+  @ApiPropertyOptional({ description: 'Current password, to confirm it is you. Needed only when the account has a password.' })
+  @IsOptional()
   @IsString()
   @MinLength(1)
   @MaxLength(128)
-  currentPassword: string;
+  currentPassword?: string;
 }
 
 export class ChangePasswordDto {

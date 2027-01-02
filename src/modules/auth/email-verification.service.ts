@@ -10,6 +10,7 @@ export class EmailVerificationService {
   async request(userId: string) {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
     if (user.isEmailVerified) return { verified: true };
+    if (!user.email) throw new BadRequestException('Add an email to your profile first');
     const url = this.config.get<string>('EMAIL_GATEWAY_URL');
     const secret = this.config.get<string>('EMAIL_GATEWAY_API_KEY');
     if (!url || !secret) throw new ServiceUnavailableException('Email verification delivery is not configured');

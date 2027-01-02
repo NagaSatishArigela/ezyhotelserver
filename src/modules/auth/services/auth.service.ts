@@ -15,6 +15,7 @@ import { JwtPayload } from '../interfaces/jwt-payload.interface';
 import { LogoutDto } from '../dto/logout.dto';
 import { RefreshTokenDto } from '../dto/refresh-token.dto';
 import { RegisterDto, VerificationType } from '../dto/register.dto';
+import { RegisterGuestDto } from '../dto/register-guest.dto';
 import { SendOtpDto } from '../dto/send-otp.dto';
 import { VerifyOtpDto } from '../dto/verify-otp.dto';
 import { FirebaseLoginDto } from '../dto/firebase-login.dto';
@@ -186,6 +187,46 @@ export class AuthService {
   }
 
   /**
+   * POST /auth/register-guest: a guest account from a verified mobile number
+   * alone, as guests sign up with a code. No email and no password; the guest
+   * can add an email later on their profile. The phone must be new: a known
+   * number signs in at verify-otp instead.
+   */
+  async registerGuest(
+    dto: RegisterGuestDto,
+    metadata?: SessionMetadata,
+  ): Promise<{ user: PublicUser; tokens: AuthTokens }> {
+    const phone = await this.otp.consumeVerificationToken(dto.verificationToken);
+    if (await this.users.findByPhone(phone)) {
+      throw new ConflictException('Phone already exists');
+    }
+    const name = dto.name?.trim();
+    try {
+      const user = await this.users.create({
+        phone,
+        ...(name ? { name } : {}),
+        globalRole: GlobalRole.USER,
+        isPhoneVerified: true,
+        isEmailVerified: false,
+        status: UserStatus.active,
+      });
+      const tokens = await this.issueAndStoreTokens(user, metadata);
+      this.logger.log({ event: 'registration', status: 'success', kind: 'guest_phone', userId: user.id });
+      this.events.emit(DOMAIN_EVENTS.USER_REGISTERED, {
+        userId: user.id,
+        phone: user.phone,
+        email: null,
+      });
+      return { user: this.toPublicUser(user), tokens };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('Phone already exists');
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Shared account-creation path (POST /auth/register and team-invite
    * registration). The phone must already be verified by the caller.
    * `withinTransaction` runs in the same DB transaction as the user insert.
@@ -255,7 +296,8 @@ export class AuthService {
     metadata?: SessionMetadata,
   ): Promise<{ user: PublicUser; tokens: AuthTokens }> {
     const user = await this.users.findByEmail(dto.email);
-    if (!user) {
+    // An account made with a code only has no password to check.
+    if (!user || !user.passwordHash) {
       // Dummy compare so response time is indistinguishable regardless of email existence
       await bcrypt.compare(dto.password, DUMMY_PASSWORD_HASH);
       this.logger.warn({ event: 'auth.login.failed', reason: 'unknown_email' });
@@ -278,7 +320,8 @@ export class AuthService {
       );
     }
 
-    const passwordMatches = await bcrypt.compare(dto.password, user.passwordHash);
+    const passwordHash = user.passwordHash;
+    const passwordMatches = await bcrypt.compare(dto.password, passwordHash);
     if (!passwordMatches) {
       const newCount = await this.redis.client.incr(failKey);
       if (newCount === 1) {

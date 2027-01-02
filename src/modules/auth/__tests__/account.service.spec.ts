@@ -56,6 +56,30 @@ describe(AccountService.name, () => {
     expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { email: 'new@example.test', isEmailVerified: false } });
   });
 
+  it('lets a guest who signed up with a code add an email without a password', async () => {
+    const { prisma, service } = setup();
+    const phoneOnly = { ...user, email: null, passwordHash: null };
+    prisma.user.findUnique.mockResolvedValueOnce(phoneOnly).mockResolvedValueOnce(null).mockResolvedValue({ ...phoneOnly, email: 'new@example.test' });
+    await service.changeEmail(caller, { email: 'new@example.test' });
+    expect(bcrypt.compare).not.toHaveBeenCalled();
+    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { email: 'new@example.test', isEmailVerified: false } });
+  });
+
+  it('still asks for the password when the account has one', async () => {
+    const { prisma, service } = setup();
+    prisma.user.findUnique.mockResolvedValue(user);
+    jest.mocked(bcrypt.compare).mockResolvedValue(false as never);
+    await expect(service.changeEmail(caller, { email: 'new@example.test' })).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('explains that a code-only account has no password to change', async () => {
+    const { prisma, service } = setup();
+    prisma.user.findUnique.mockResolvedValue({ ...user, email: null, passwordHash: null });
+    await expect(service.changePassword(caller, { currentPassword: 'x', newPassword: 'New@12345' })).rejects.toThrow('has no password');
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
   it('changes the mobile number only after the code for that number', async () => {
     const { prisma, otp, service } = setup();
     prisma.user.findUnique.mockResolvedValueOnce(user).mockResolvedValueOnce(null).mockResolvedValue(user);

@@ -14,7 +14,8 @@ const DEMO_EMAILS = new Set<string>(Object.values(DEMO_ACCOUNTS).map((a) => a.em
 export interface AccountView {
   id: string;
   name: string | null;
-  email: string;
+  /** Null for a guest who signed up with a mobile number only. */
+  email: string | null;
   phone: string;
   isEmailVerified: boolean;
   isPhoneVerified: boolean;
@@ -111,7 +112,8 @@ export class AccountService {
   async changeEmail(caller: JwtPayload, dto: ChangeEmailDto): Promise<AccountView> {
     const user = await this.current(caller);
     this.assertNotDemo(user.email, 'email');
-    await this.assertPassword(user.passwordHash, dto.currentPassword);
+    // A guest who signed up with a code has no password, so adding an email needs none.
+    if (user.passwordHash) await this.assertPassword(user.passwordHash, dto.currentPassword ?? '');
     if (user.email === dto.email) throw new BadRequestException('This is already your email');
     const taken = await this.prisma.user.findUnique({ where: { email: dto.email }, select: { id: true } });
     if (taken && taken.id !== caller.id) throw new ConflictException('This email is linked to another account');
@@ -130,6 +132,9 @@ export class AccountService {
   /** Changes the password and signs the person out everywhere else. */
   async changePassword(caller: JwtPayload, dto: ChangePasswordDto): Promise<{ changed: true; otherSessionsEnded: number }> {
     const user = await this.current(caller);
+    if (!user.passwordHash) {
+      throw new BadRequestException('This account signs in with a code sent to your mobile, so it has no password');
+    }
     await this.assertPassword(user.passwordHash, dto.currentPassword);
     if (await bcrypt.compare(dto.newPassword, user.passwordHash)) {
       throw new BadRequestException('Choose a password you have not used here before');
@@ -186,8 +191,8 @@ export class AccountService {
   }
 
   /** The staging role buttons sign in by these emails and numbers, so they stay fixed there. */
-  private assertNotDemo(email: string, what: string) {
-    if (stagingMode({ STAGING_MODE: this.config.get<string>('STAGING_MODE') }) && DEMO_EMAILS.has(email)) {
+  private assertNotDemo(email: string | null, what: string) {
+    if (email && stagingMode({ STAGING_MODE: this.config.get<string>('STAGING_MODE') }) && DEMO_EMAILS.has(email)) {
       throw new BadRequestException(`Demo accounts keep their ${what} on staging`);
     }
   }

@@ -536,4 +536,59 @@ describe(AuthService.name, () => {
     ).rejects.toThrow(ConflictException);
     expect(users.createWithinTransaction).not.toHaveBeenCalled();
   });
+
+  describe('guest sign-up with a mobile number only', () => {
+    const phoneOnlyGuest: User = { ...activeUser, email: null, passwordHash: null, name: 'Ramesh Kumar' };
+
+    it('creates a guest with no email or password and signs them in', async () => {
+      otp.consumeVerificationToken.mockResolvedValue('9876543210');
+      users.findByPhone.mockResolvedValue(null);
+      users.create.mockResolvedValue(phoneOnlyGuest);
+
+      const result = await service.registerGuest({ verificationToken: 'token-123', name: '  Ramesh Kumar ' });
+
+      expect(otp.consumeVerificationToken).toHaveBeenCalledWith('token-123');
+      const data = users.create.mock.calls[0][0];
+      expect(data).toEqual({
+        phone: '9876543210',
+        name: 'Ramesh Kumar',
+        globalRole: GlobalRole.USER,
+        isPhoneVerified: true,
+        isEmailVerified: false,
+        status: UserStatus.active,
+      });
+      expect(data).not.toHaveProperty('email');
+      expect(data).not.toHaveProperty('passwordHash');
+      expect(result.user).not.toHaveProperty('passwordHash');
+      expect(result.user.email).toBeNull();
+      expect(result.tokens.accessToken).toBe('access-token');
+      expect(events.emit).toHaveBeenCalledWith('user.registered', { userId: phoneOnlyGuest.id, phone: '9876543210', email: null });
+    });
+
+    it('leaves the name out when the guest skips it', async () => {
+      otp.consumeVerificationToken.mockResolvedValue('9876543210');
+      users.findByPhone.mockResolvedValue(null);
+      users.create.mockResolvedValue({ ...phoneOnlyGuest, name: null });
+
+      await service.registerGuest({ verificationToken: 'token-123', name: '   ' });
+      expect(users.create.mock.calls[0][0]).not.toHaveProperty('name');
+    });
+
+    it('refuses a number that already has an account', async () => {
+      otp.consumeVerificationToken.mockResolvedValue('9876543210');
+      users.findByPhone.mockResolvedValue(activeUser);
+
+      await expect(service.registerGuest({ verificationToken: 'token-123' })).rejects.toBeInstanceOf(ConflictException);
+      expect(users.create).not.toHaveBeenCalled();
+    });
+
+    it('never lets an account with no password sign in with a password', async () => {
+      users.findByEmail.mockResolvedValue({ ...phoneOnlyGuest, email: 'ramesh@example.com' });
+
+      await expect(service.login({ email: 'ramesh@example.com', password: 'Anything@123' })).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+      expect(tokens.createTokens).not.toHaveBeenCalled();
+    });
+  });
 });
