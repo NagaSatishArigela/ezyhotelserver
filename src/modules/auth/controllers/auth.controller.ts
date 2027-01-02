@@ -14,6 +14,7 @@ import { LoginDto } from '../dto/login.dto';
 import { LogoutDto } from '../dto/logout.dto';
 import { RefreshTokenDto } from '../dto/refresh-token.dto';
 import { RegisterDto } from '../dto/register.dto';
+import { RegisterGuestDto } from '../dto/register-guest.dto';
 import { SendOtpDto } from '../dto/send-otp.dto';
 import { VerifyOtpDto } from '../dto/verify-otp.dto';
 import { FirebaseLoginDto } from '../dto/firebase-login.dto';
@@ -101,6 +102,17 @@ export class AuthController {
   @Post('register')
   register(@Body() dto: RegisterDto, @Req() request: AuthRequest) {
     return this.authService.register(dto, this.sessionMetadata(request));
+  }
+
+  @ApiOperation({ summary: 'Sign up a guest with a verified mobile number only (no email or password)' })
+  @ApiOkResponse({ description: 'Guest account created and tokens issued' })
+  @ApiBadRequestResponse({ description: 'Invalid or used verification token' })
+  @ApiConflictResponse({ description: 'Phone already exists' })
+  @ApiTooManyRequestsResponse({ description: 'Too many registration attempts' })
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @Post('register-guest')
+  registerGuest(@Body() dto: RegisterGuestDto, @Req() request: AuthRequest) {
+    return this.authService.registerGuest(dto, this.sessionMetadata(request));
   }
 
   @ApiOperation({ summary: 'Login with email and password fallback' })

@@ -107,7 +107,7 @@ export class TeamService {
         userId: owner.id,
         name: owner.name,
         phone: owner.phone,
-        email: owner.email,
+        email: owner.email ?? '',
         role: PropertyRole.OWNER,
         joinedAt: ownerRow?.createdAt ?? property.createdAt,
       });
@@ -120,7 +120,7 @@ export class TeamService {
         userId: user.id,
         name: user.name,
         phone: user.phone,
-        email: user.email,
+        email: user.email ?? '',
         role: row.role,
         joinedAt: row.createdAt,
       });

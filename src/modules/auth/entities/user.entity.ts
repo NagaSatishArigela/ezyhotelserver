@@ -5,8 +5,8 @@ export { GlobalRole, PropertyRole, UserStatus };
 export interface UserEntity {
   id: string;
   phone: string;
-  email: string;
-  passwordHash: string;
+  email: string | null;
+  passwordHash: string | null;
   globalRole: GlobalRole;
   isPhoneVerified: boolean;
   isEmailVerified: boolean;

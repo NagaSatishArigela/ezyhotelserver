@@ -64,7 +64,8 @@ export type DomainEventName = (typeof DOMAIN_EVENTS)[keyof typeof DOMAIN_EVENTS]
 export interface UserRegisteredPayload {
   userId: string;
   phone: string;
-  email: string;
+  /** Null when a guest signed up with a mobile number only. */
+  email: string | null;
 }
 
 export interface HotelOnboardingSubmittedPayload {

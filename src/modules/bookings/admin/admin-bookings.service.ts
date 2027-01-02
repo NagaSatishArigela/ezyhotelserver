@@ -216,7 +216,7 @@ export class AdminBookingsService {
       booking,
       property: property ?? { id: booking.propertyId, name: '', city: '', area: null },
       guest: guest
-        ? { id: booking.guestId, phone: guest.phone, email: guest.email }
+        ? { id: booking.guestId, phone: guest.phone, email: guest.email ?? '' }
         : { id: booking.guestId, phone: booking.guestPhone ?? '', email: booking.guestEmail ?? '' },
       timeline: this.buildTimeline(booking, adminActions),
       adminActions,

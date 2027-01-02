@@ -422,6 +422,6 @@ export class PropertiesRepository {
       where: { id: { in: unique } },
       select: { id: true, name: true, email: true, phone: true },
     });
-    return new Map(users.map((u) => [u.id, { name: u.name, email: u.email, phone: u.phone }]));
+    return new Map(users.map((u) => [u.id, { name: u.name, email: u.email ?? '', phone: u.phone }]));
   }
 }

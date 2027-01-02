@@ -46,9 +46,11 @@ enum UserStatus {
 model User {
   id              String             @id @default(uuid()) @db.Uuid
   phone           String             @unique @db.VarChar(10)
-  email           String             @unique @db.VarChar(254)
+  /// Optional: guests can sign up with a mobile number and a code only.
+  email           String?            @unique @db.VarChar(254)
   name            String?            @db.VarChar(120)
-  passwordHash    String             @map("password_hash")
+  /// Null for accounts that sign in with a code only.
+  passwordHash    String?            @map("password_hash")
   globalRole      GlobalRole         @default(USER) @map("global_role")
   isPhoneVerified Boolean            @default(false) @map("is_phone_verified")
   isEmailVerified Boolean            @default(false) @map("is_email_verified")

@@ -11,6 +11,7 @@ describe(AuthController.name, () => {
     sendOtp: jest.fn(),
     verifyOtp: jest.fn(),
     register: jest.fn(),
+    registerGuest: jest.fn(),
     login: jest.fn(),
     refreshToken: jest.fn(),
     logout: jest.fn(),
@@ -68,6 +69,27 @@ describe(AuthController.name, () => {
       .expect(400);
 
     expect(authService.register).not.toHaveBeenCalled();
+  });
+
+  it('POST /auth/register-guest signs up with a verification token and an optional name', async () => {
+    authService.registerGuest.mockResolvedValue({
+      user: { id: 'user-id', phone: '9876543210', email: null, globalRole: 'USER' },
+      tokens: { accessToken: 'access-token', refreshToken: 'refresh-token', tokenType: 'Bearer', expiresIn: 900 },
+    });
+    const token = 'a1b2c3d4-e5f6-4890-abcd-ef1234567890';
+
+    await request(app.getHttpServer()).post('/auth/register-guest').send({ verificationToken: token, name: 'Ramesh' }).expect(201);
+    expect(authService.registerGuest).toHaveBeenCalledWith({ verificationToken: token, name: 'Ramesh' }, expect.anything());
+
+    await request(app.getHttpServer()).post('/auth/register-guest').send({ verificationToken: token }).expect(201);
+  });
+
+  it('POST /auth/register-guest refuses a bad token, a long name and extra fields', async () => {
+    const token = 'a1b2c3d4-e5f6-4890-abcd-ef1234567890';
+    await request(app.getHttpServer()).post('/auth/register-guest').send({ verificationToken: 'nope' }).expect(400);
+    await request(app.getHttpServer()).post('/auth/register-guest').send({ verificationToken: token, name: 'x'.repeat(121) }).expect(400);
+    await request(app.getHttpServer()).post('/auth/register-guest').send({ verificationToken: token, password: 'Secret@123' }).expect(400);
+    expect(authService.registerGuest).not.toHaveBeenCalled();
   });
 
   it('POST /auth/verify-otp returns login tokens for existing users', async () => {

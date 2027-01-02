@@ -48,6 +48,11 @@ export class NotificationDeliveryService implements OnModuleInit {
     }
 
     if (payload.channel === 'email') {
+      // Guests who signed up with a mobile number may have no email.
+      if (!user.email) {
+        this.logger.debug(`Recipient ${payload.recipientUserId} has no email (template ${payload.templateId})`);
+        return;
+      }
       await this.sendEmail(user.email, payload);
       return;
     }
