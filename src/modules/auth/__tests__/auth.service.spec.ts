@@ -1,7 +1,7 @@
 import { ConflictException, ForbiddenException, HttpException, HttpStatus, Logger, UnauthorizedException } from '@nestjs/common';
 import { GlobalRole, Session, User, UserStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
-import { AuthService } from '../services/auth.service';
+import { AuthService, STAFF_PHONE_SIGN_IN_REFUSED } from '../services/auth.service';
 import { VerificationType } from '../dto/register.dto';
 
 jest.mock('bcrypt', () => ({
@@ -272,6 +272,32 @@ describe(AuthService.name, () => {
       service.verifyOtp({ phone: '9876543210', otp: '123456' }),
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
+
+  describe.each([GlobalRole.SUPER_ADMIN, GlobalRole.ADMIN, GlobalRole.SUPPORT])(
+    'staff account (%s)',
+    (globalRole) => {
+      it('is refused sign-in with an SMS code', async () => {
+        otp.verify.mockResolvedValue({ verificationToken: 'token-123' });
+        users.findByPhone.mockResolvedValue({ ...activeUser, globalRole });
+
+        await expect(
+          service.verifyOtp({ phone: '9876543210', otp: '123456' }),
+        ).rejects.toThrow(STAFF_PHONE_SIGN_IN_REFUSED);
+        expect(users.createSession).not.toHaveBeenCalled();
+        expect(events.emit).not.toHaveBeenCalledWith('auth.guest_phone_verified', expect.anything());
+      });
+
+      it('is refused sign-in with Firebase phone auth', async () => {
+        firebase.verifyIdToken.mockResolvedValue({ phone_number: '9876543210' });
+        users.findByPhone.mockResolvedValue({ ...activeUser, globalRole });
+
+        await expect(
+          service.firebaseLogin({ idToken: 'firebase-id-token' }, { device: 'jest', ip: '127.0.0.1' }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(users.createSession).not.toHaveBeenCalled();
+      });
+    },
+  );
 
   it('rotates refresh tokens', async () => {
     tokens.verifyRefreshToken.mockResolvedValue({
