@@ -31,7 +31,15 @@ describe(GuestBookingsService.name, () => {
     getGuestTokenBooking: jest.fn(),
     holdUntil: jest.fn(async () => new Date('2027-01-03T10:10:00.000Z')),
   };
-  const payments = { createOrder: jest.fn(), simulateCheckout: jest.fn(), verifyAndCapture: jest.fn() };
+  const payments = {
+    createOrder: jest.fn(),
+    simulateCheckout: jest.fn(),
+    verifyAndCapture: jest.fn(),
+    quoteExtension: jest.fn(),
+    createExtensionOrder: jest.fn(),
+    verifyExtension: jest.fn(),
+  };
+  (bookings as Record<string, jest.Mock>).cancel = jest.fn(async () => booking({ status: 'cancelled' }));
   let service: GuestBookingsService;
 
   const dto = {
@@ -101,5 +109,17 @@ describe(GuestBookingsService.name, () => {
     const owner = { kind: 'guest_token' as const, bookingId: 'booking-1' };
     await service.createPaymentOrder(owner);
     expect(payments.createOrder).toHaveBeenCalledWith('booking-1', owner);
+  });
+
+  it('cancels and extends only through the checked token owner', async () => {
+    const owner = { kind: 'guest_token' as const, bookingId: 'booking-1' };
+    const out = await service.cancel(owner, { reason: 'plans changed' });
+    expect((bookings as Record<string, jest.Mock>).cancel).toHaveBeenCalledWith('booking-1', owner, { reason: 'plans changed' });
+    expect(out.status).toBe('cancelled');
+    await service.quoteExtension(owner, 2);
+    expect(payments.quoteExtension).toHaveBeenCalledWith('booking-1', owner, 2);
+    payments.createExtensionOrder.mockResolvedValueOnce({ requiresPayment: false, applied: true, booking: booking({ status: 'confirmed' }) });
+    const applied = await service.createExtensionOrder(owner, 1);
+    expect(applied).toMatchObject({ applied: true, booking: { status: 'confirmed', holdUntil: expect.anything() } });
   });
 });

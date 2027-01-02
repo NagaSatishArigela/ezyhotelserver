@@ -162,6 +162,8 @@ export class AuthService {
     }
 
     const tokens = await this.issueAndStoreTokens(user, metadata);
+    // The number is proven now: website bookings made with it join this account.
+    this.events.emit(DOMAIN_EVENTS.GUEST_PHONE_VERIFIED, { userId: user.id, phone: dto.phone });
     this.logger.log({
       event: 'otp_login',
       status: 'success',
@@ -217,6 +219,7 @@ export class AuthService {
         phone: user.phone,
         email: null,
       });
+      this.events.emit(DOMAIN_EVENTS.GUEST_PHONE_VERIFIED, { userId: user.id, phone });
       return { user: this.toPublicUser(user), tokens };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {

@@ -142,6 +142,11 @@ describe('PaymentsService guest extension', () => {
       expect(q.available).toBe(false);
     });
 
+    it("never shows the guest the platform's commission", async () => {
+      const q = await service.quoteExtension('booking-1', 'guest-1', 2);
+      expect(q).not.toHaveProperty('commissionPaise');
+    });
+
     it('refuses stays past the longest stay and bookings of other guests', async () => {
       await expect(service.quoteExtension('booking-1', 'guest-1', 166)).rejects.toThrow(BadRequestException);
       await expect(service.quoteExtension('booking-1', 'someone-else', 1)).rejects.toThrow(NotFoundException);

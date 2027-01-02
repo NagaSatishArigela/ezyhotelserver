@@ -646,6 +646,23 @@ export class BookingsService {
     return updated;
   }
 
+  /**
+   * What cancelling now would give back, by the same rule cancel() uses, so
+   * the guest sees the exact amount before they confirm.
+   */
+  async cancelPreview(
+    bookingId: string,
+    owner: BookingOwner,
+  ): Promise<{ canCancel: boolean; refundAmountPaise: number; totalAmountPaise: number }> {
+    const booking = await this.getOwnedByGuest(bookingId, owner);
+    const canCancel = booking.status === BookingStatus.confirmed;
+    return {
+      canCancel,
+      refundAmountPaise: canCancel ? calculateBookingRefund(booking) : 0,
+      totalAmountPaise: booking.totalAmountPaise,
+    };
+  }
+
   async cancel(bookingId: string, owner: BookingOwner, dto: CancelBookingDto): Promise<Booking> {
     const booking = await this.getOwnedByGuest(bookingId, owner);
     if (booking.status !== BookingStatus.confirmed) {

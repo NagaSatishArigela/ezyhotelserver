@@ -60,7 +60,8 @@ interface ExtensionIntent {
   totalPaise: number;
 }
 
-export interface ExtensionQuoteView extends ExtensionQuote {
+/** What a guest sees for extra hours: never the platform's commission. */
+export interface ExtensionQuoteView extends Omit<ExtensionQuote, 'commissionPaise'> {
   bookingId: string;
   currentCheckOutAt: string;
   newCheckOutAt: string;
@@ -615,8 +616,15 @@ export class PaymentsService {
   }
 
   private toQuoteView(booking: Booking, priced: PricedExtension, available: boolean): ExtensionQuoteView {
+    const q = priced.quote;
     return {
-      ...priced.quote,
+      hoursAdded: q.hoursAdded,
+      newTotalHours: q.newTotalHours,
+      amountPaise: q.amountPaise,
+      gstRatePct: q.gstRatePct,
+      gstPaise: q.gstPaise,
+      totalPaise: q.totalPaise,
+      capApplied: q.capApplied,
       bookingId: booking.id,
       currentCheckOutAt: booking.checkOutAt.toISOString(),
       newCheckOutAt: priced.newCheckOutAt.toISOString(),
